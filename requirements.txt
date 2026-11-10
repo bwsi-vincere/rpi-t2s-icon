@@ -1,0 +1,7 @@
+vosk
+pyaudio
+tksvg
+emoji
+gpiozero
+faster-whisper
+numpy

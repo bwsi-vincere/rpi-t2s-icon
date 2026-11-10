@@ -1,0 +1,10 @@
+Python.code-workspace
+__pycache__
+emoji/
+model/
+models/
+docs/
+recordings/
+logs/
+.venv/
+model.partial/
