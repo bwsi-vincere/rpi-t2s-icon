@@ -21,8 +21,10 @@ import wave
 import numpy as np
 import pyaudio
 
+import battery
 import emoji_render
 import stt_engines
+import ui
 from emoji_lookup import match_emojis
 
 try:
@@ -61,6 +63,11 @@ LED_PIN = 27              # BCM GPIO 27 (pin 13) -> 220 ohm -> LED -> GND (pin 1
 SHUTDOWN_HOLD_SECONDS = 10  # hold the GPIO button this long to power off safely; None = never
 FULLSCREEN = running_on_pi()  # fills the 4.3" HDMI LCD on the Pi; windowed on a PC
 WINDOW_SIZE = "800x480"   # 4.3" HDMI LCD resolution; change for other panels
+DISPLAY_MODE = "text+icons"  # text+icons | text | icons (the paper compares text+icons with text)
+BATTERY_SOURCE = "auto"   # auto | sysfs | pisugar | max17040 | ina219 | windows | demo | none
+BATTERY_CELLS = 1         # Li-ion cells in series: 1 for the 3.7 V battery in the proposal
+BATTERY_POLL_SECONDS = 20
+AUTO_SHUTDOWN_PERCENT = 5  # power off safely when this low and not charging; None = never
 
 # Button wiring -> gpiozero options. Use the 3.3 V pins (1 or 17), never 5 V.
 BUTTON_WIRING_OPTIONS = {
@@ -77,21 +84,28 @@ RECORDINGS_DIR = os.path.join(BASE_DIR, "recordings")
 LOG_PATH = os.path.join(BASE_DIR, "logs", "transcripts.csv")
 TIMES_PATH = os.path.join(BASE_DIR, "logs", "response_times.csv")
 
-BG = "#2E3440"
-FG = "#ECEFF4"
-ACCENT = "#88C0D0"
-MUTED = "#4C566A"
-
-IDLE_EMOJI = "\U0001F3A4"  # microphone
 IDLE_TEXT = "Hold the button and speak"
+MESSAGE_PICTURES = {        # friendly picture for each "try again" message
+    "short": "\u23F1\uFE0F",   # stopwatch
+    "quiet": "\U0001F509",     # speaker, low volume
+    "none": "\U0001F914",      # thinking face
+    "failed": "\U0001F504",    # arrows: try again
+}
+
+
+def mic_level(data):
+    """0..1 loudness of one 16-bit chunk: -50 dBFS is silent, -10 dBFS is full."""
+    samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+    rms = float(np.sqrt(np.mean(samples * samples))) if len(samples) else 0.0
+    return min(1.0, max(0.0, (20 * np.log10(rms + 1e-6) + 50) / 40))
 
 
 class VisualAidApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Speech to Emoji")
+        self.root.title("H.E.A.R.")
         self.root.geometry(WINDOW_SIZE)
-        self.root.configure(bg=BG)
+        self.root.configure(bg=ui.BG)
         if FULLSCREEN:
             self.root.attributes("-fullscreen", True)
         self.root.bind("<Escape>", lambda _e: self.root.attributes("-fullscreen", False))
@@ -104,36 +118,41 @@ class VisualAidApp:
         self.recording = threading.Event()
         self.transcribing = threading.Event()
         self.trial = {}  # perf_counter times of the current press, release and screen updates
-
-        # --- UI ---
-        self.status_label = tk.Label(
-            root, text="Loading speech engine...", font=("Arial", 14),
-            fg=ACCENT, bg=BG,
-        )
-        self.status_label.pack(pady=(10, 0))
-
-        self.text_label = tk.Label(
-            root, text="", font=("Arial", 24, "bold"), fg=FG, bg=BG,
-            wraplength=760, justify="center", height=3,
-        )
-        self.text_label.pack(pady=(6, 4), fill="x")
-
-        self.strip = tk.Frame(root, bg=BG)
-        self.strip.pack(expand=True)
-
-        self.speak_button = tk.Button(
-            root, text="Hold to speak", font=("Arial", 18, "bold"),
-            fg=FG, bg=MUTED, activebackground=ACCENT, relief="flat",
-            padx=30, pady=8, state=tk.DISABLED,
-        )
-        self.speak_button.pack(pady=(4, 14))
-        # Press-and-hold behaviour, mirroring the GPIO button.
-        self.speak_button.bind("<ButtonPress-1>", lambda _e: self.start_recording())
-        self.speak_button.bind("<ButtonRelease-1>", lambda _e: self.stop_recording())
+        self.state = "loading"
+        self.battery_low_readings = 0
 
         if not emoji_render.assets_available():
             print("Emoji SVGs not found. Run: python scripts/fetch_openmoji.py")
-        self.show_idle()
+
+        # --- UI: header, sentence, picture stage, footer ---
+        ui.fix_scaling(root)
+        font = ui.pick_font(root)
+        self.header = ui.Header(root, font)
+        self.header.pack(fill="x")
+        self.transcript = ui.Transcript(root, font)
+        self.transcript.pack(fill="x")
+
+        footer = tk.Frame(root, bg=ui.BG, height=50)
+        footer.pack(side="bottom", fill="x")
+        footer.pack_propagate(False)
+        self.level_meter = ui.LevelMeter(footer)
+        self.level_meter.pack(side="left", padx=(16, 0))
+        # The on-screen button stands in for the GPIO button on a PC; see below.
+        self.speak_button = tk.Button(
+            footer, text="Hold to speak", font=(font, 15, "bold"),
+            fg="#FFFFFF", bg=ui.BUTTON_BG, activeforeground="#FFFFFF",
+            activebackground=ui.BUTTON_ACTIVE, relief="flat", padx=18, pady=4,
+            state=tk.DISABLED, cursor="hand2",
+        )
+        self.speak_button.bind("<ButtonPress-1>", lambda _e: self.start_recording())
+        self.speak_button.bind("<ButtonRelease-1>", lambda _e: self.stop_recording())
+        self.status_label = tk.Label(footer, text="", font=(font, 16, "bold"),
+                                     fg=ui.MUTED_FG, bg=ui.BG)
+        self.status_label.pack(side="left", expand=True)
+
+        self.stage = ui.Stage(root, font)
+        self.stage.pack(fill="both", expand=True)
+        self.set_state("loading", "Loading speech engine...")
 
         # --- Hardware button and status LED (optional) ---
         self.gpio_button = None
@@ -161,11 +180,15 @@ class VisualAidApp:
             except Exception as exc:
                 print(f"Status LED unavailable ({exc})")
         self.set_led("blink")  # until the speech engine is ready
+        if self.gpio_button is None:
+            self.speak_button.pack(side="right", padx=(0, 14))
 
-        # --- Speech thread ---
+        # --- Speech and battery threads ---
         self.stt_thread = threading.Thread(target=self.recognize_speech, daemon=True)
         self.stt_thread.start()
+        threading.Thread(target=self.watch_battery, daemon=True).start()
         self.root.after(50, self.process_queue)
+        self.root.after(60, self.animate)
 
     # ------------------------------------------------------------------ control
     def start_recording(self):
@@ -212,8 +235,9 @@ class VisualAidApp:
         self.ready = False
         self.recording.clear()
         self.set_led("off")
-        self.status_label.config(text="Shutting down. Switch off when the screen goes dark.")
-        self.speak_button.config(state=tk.DISABLED)
+        self.set_state("shutdown", "Shutting down. Switch off when the screen goes dark.")
+        self.stage.show_picture("\U0001F44B", "shutdown")  # waving hand
+        self.transcript.show("Goodbye!", muted=True)
         self.root.update_idletasks()
         for command in (["systemctl", "poweroff"], ["sudo", "-n", "shutdown", "-h", "now"]):
             try:
@@ -224,50 +248,71 @@ class VisualAidApp:
         self.status_label.config(text="Shutdown failed. Close the app and use the desktop menu.")
 
     # ---------------------------------------------------------------------- UI
+    def set_state(self, state, hint=None):
+        """Header pill, footer hint, level meter and button for one app state."""
+        self.state = state
+        self.header.set_state(state)
+        if hint is not None:
+            self.status_label.config(text=hint)
+        self.level_meter.set_active(state == "listening")
+        if state != "listening":
+            self.stage.level = 0.0
+        if state == "listening":
+            self.speak_button.config(bg=ui.BUTTON_ACTIVE, text="Release when done")
+        elif state == "thinking":
+            self.speak_button.config(bg=ui.BUTTON_BG, text="Please wait")
+        elif state in ("ready", "result", "message"):
+            self.speak_button.config(state=tk.NORMAL, bg=ui.BUTTON_BG, text="Hold to speak")
+        else:
+            self.speak_button.config(state=tk.DISABLED)
+
     def process_queue(self):
-        """Drain messages from the speech thread and update the UI."""
+        """Drain messages from the speech and battery threads and update the UI."""
         try:
             while True:
                 message = self.message_queue.get_nowait()
                 kind = message[0]
                 if kind == "ready":
                     self.ready = True
-                    self.status_label.config(text=message[1])
-                    self.speak_button.config(state=tk.NORMAL, bg=MUTED, text="Hold to speak")
+                    self.show_idle(message[1])
                     self.set_led("off")
                 elif kind == "recording_started":
-                    self.status_label.config(text="Listening...")
-                    self.text_label.config(text="")
-                    self.clear_strip()
-                    self.speak_button.config(bg=ACCENT, text="Release when done")
+                    self.transcript.show("")
+                    self.stage.show_microphone("listening")
+                    self.set_state("listening", "Listening... let go when you finish")
                     self.set_led("on")
                 elif kind == "partial":
-                    text_shown, icons_shown = self.update_ui(message[1], message[2])
+                    text_shown, icons_shown = self.update_ui(message[1], message[2], live=True)
                     self.trial.setdefault("live_text", text_shown)
                     if icons_shown is not None:
                         self.trial.setdefault("live_icons", icons_shown)
+                elif kind == "level":
+                    self.level_meter.set_level(message[1])
+                    self.stage.level = message[1]
                 elif kind == "transcript":
                     text_shown, icons_shown = self.update_ui(message[1], message[2])
-                    self.status_label.config(text="Hold the button to speak again")
-                    self.speak_button.config(bg=MUTED, text="Hold to speak")
+                    self.set_state("result", "Hold the button to speak again")
                     self.set_led("off")
                     if message[3] is not None:
                         self.log_response_times(message[3], message[1], message[2],
                                                 text_shown, icons_shown)
                 elif kind == "transcribing":
-                    self.status_label.config(text="Transcribing...")
-                    self.speak_button.config(bg=MUTED, text="Please wait")
+                    if self.stage.mode != "cards":
+                        self.stage.show_thinking()
+                    self.set_state("thinking", "Thinking...")
                     self.set_led("blink")
                 elif kind == "no_speech":
-                    self.show_idle(message[1] if len(message) > 1 else "No speech detected. Try again.")
-                    self.speak_button.config(bg=MUTED, text="Hold to speak")
+                    self.show_message(message[1] if len(message) > 1 else "No speech detected. Try again.")
                     self.set_led("off")
                 elif kind == "status":
                     self.status_label.config(text=message[1])
+                elif kind == "battery":
+                    self.on_battery(*message[1:])
                 elif kind == "error":
                     self.ready = False
-                    self.status_label.config(text=message[1])
-                    self.speak_button.config(state=tk.DISABLED)
+                    self.stage.show_picture("\u26A0\uFE0F", "error")  # warning sign
+                    self.transcript.show(message[1], muted=True)
+                    self.set_state("error", "Ask a grown-up to check the device")
                     self.set_led("blink")
                 elif kind == "shutdown":
                     self.shutdown()
@@ -277,52 +322,89 @@ class VisualAidApp:
         if self.running:
             self.root.after(50, self.process_queue)
 
-    def show_idle(self, status=IDLE_TEXT):
-        self.status_label.config(text=status)
-        self.text_label.config(text="")
-        self.clear_strip()
-        image = emoji_render.get_emoji_image(IDLE_EMOJI, 150, master=self.root)
-        if image is not None:
-            label = tk.Label(self.strip, image=image, bg=BG)
-            label.image = image
+    def watch_battery(self):
+        """Background loop: read the UPS module and post the level to the UI."""
+        monitor = battery.BatteryMonitor(BATTERY_SOURCE, BATTERY_CELLS)
+        if monitor.source is None:
+            if BATTERY_SOURCE not in (None, "none"):
+                print("Battery level unavailable; see the battery section in README.md")
+            self.message_queue.put(("battery", None, None, None))
+            return
+        print(f"Battery level from {monitor.source}")
+        while self.running:
+            percent, charging = monitor.read()
+            self.message_queue.put(("battery", percent, charging, monitor.source))
+            time.sleep(BATTERY_POLL_SECONDS)
+
+    def on_battery(self, percent, charging, source):
+        indicator = self.header.battery
+        if source is None:
+            indicator.pack_forget()
+            return
+        indicator.set(percent, charging)
+        if percent is None:
+            return
+        low = percent <= indicator.LOW and not charging
+        if low and self.state in ("ready", "result", "message"):
+            self.status_label.config(text="Battery low. Please charge the device.")
+
+        real_hardware = source not in ("demo", "windows") and running_on_pi()
+        if (AUTO_SHUTDOWN_PERCENT is not None and real_hardware
+                and percent <= AUTO_SHUTDOWN_PERCENT and not charging):
+            self.battery_low_readings += 1
         else:
-            label = tk.Label(self.strip, text="MIC", font=("Arial", 40, "bold"), fg=MUTED, bg=BG)
-        label.grid(row=0, column=0)
+            self.battery_low_readings = 0
+        # Three readings in a row, so one voltage dip under load does not power off.
+        if (self.battery_low_readings >= 3 and not self.recording.is_set()
+                and not self.transcribing.is_set()):
+            print(f"Battery at {percent:.0f}%: shutting down to protect the SD card")
+            self.shutdown()
 
-    def clear_strip(self):
-        for child in self.strip.winfo_children():
-            child.destroy()
+    def animate(self):
+        """Breathing rings, bouncing dots, level bars, card slide-in, low-battery blink."""
+        if not self.running:
+            return
+        now = time.monotonic()
+        self.stage.tick(now, self.stage.level)
+        self.level_meter.tick(now)
+        self.header.battery.tick(now)
+        self.root.after(60, self.animate)
 
-    def update_ui(self, text, matches):
-        """Show the transcript, then rebuild the emoji strip; return when each was drawn."""
-        self.text_label.config(text=text[:1].upper() + text[1:])
-        self.root.update_idletasks()
-        text_shown = time.perf_counter()
-        self.clear_strip()
-        if not matches:
+    def show_idle(self, hint=IDLE_TEXT):
+        self.transcript.show("")
+        self.stage.show_microphone("ready")
+        self.set_state("ready", hint)
+
+    def show_message(self, text):
+        """A friendly picture and a short "try again" line instead of an empty screen."""
+        lowered = text.lower()
+        key = ("short" if "short" in lowered else "quiet" if "quiet" in lowered
+               else "failed" if "failed" in lowered else "none")
+        self.stage.show_picture(MESSAGE_PICTURES[key])
+        self.transcript.show(text, muted=True)
+        self.set_state("message", "Hold the button and try again")
+
+    def update_ui(self, text, matches, live=False):
+        """Show the sentence, then the picture cards; return when each was drawn."""
+        show_text = DISPLAY_MODE in ("text+icons", "text")
+        show_icons = DISPLAY_MODE in ("text+icons", "icons")
+        text_shown = icons_shown = None
+        if show_text:
+            self.transcript.show(text[:1].upper() + text[1:], matches,
+                                 highlight=show_icons)
+            self.root.update_idletasks()
+            text_shown = time.perf_counter()
+        if not show_icons or not matches:
+            if not live:
+                if show_icons:  # nothing in icons.json matched: a speech balloon, not stale cards
+                    self.stage.show_picture("\U0001F4AC", "result")
+                else:           # text-only condition of the study: no pictures at all
+                    self.stage.clear()
             return text_shown, None
-
-        # 7 x 96 px fits two rows; fall back to 64 px / three rows when busy.
-        if len(matches) <= 14:
-            size, per_row, max_rows = 96, 7, 2
-        else:
-            size, per_row, max_rows = 64, 11, 3
-        matches = matches[-(per_row * max_rows):]  # keep the most recent
-
-        for index, (phrase, char) in enumerate(matches):
-            row, col = divmod(index, per_row)
-            image = emoji_render.get_emoji_image(char, size, master=self.root)
-            if image is not None:
-                label = tk.Label(self.strip, image=image, bg=BG)
-                label.image = image
-            else:  # no SVG for this emoji: show the word instead
-                label = tk.Label(
-                    self.strip, text=phrase, font=("Arial", 14), fg=ACCENT, bg=BG,
-                    width=max(6, size // 10), wraplength=size,
-                )
-            label.grid(row=row, column=col, padx=4, pady=4)
+        self.stage.show_cards(matches, animate=not live)
         self.root.update_idletasks()
-        return text_shown, time.perf_counter()
+        icons_shown = time.perf_counter()
+        return text_shown, icons_shown
 
     # ------------------------------------------------------------------ speech
     def load_engines(self):
@@ -409,6 +491,8 @@ class VisualAidApp:
             try:
                 data = stream.read(frames, exception_on_overflow=False)
                 held = self.recording.is_set()
+                if held:
+                    self.message_queue.put(("level", mic_level(data)))
 
                 if state == "idle":
                     if not held:

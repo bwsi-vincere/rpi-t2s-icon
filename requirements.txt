@@ -1,3 +1,6 @@
+# Pi 4B: tksvg has no wheel. From the venv, install with
+#   pip install scikit-build
+#   pip install --no-build-isolation -r requirements.txt
 vosk
 pyaudio
 tksvg
@@ -5,3 +8,4 @@ emoji
 gpiozero
 faster-whisper
 numpy
+smbus2  # battery percentage from an I2C UPS HAT (README section 13)

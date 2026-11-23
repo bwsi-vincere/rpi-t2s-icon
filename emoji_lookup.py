@@ -76,6 +76,24 @@ def load_icon_database(path=ICONS_PATH):
 
 
 ICON_TERMS, FALLBACK_TO_EMOJI_NAMES = load_icon_database()
+
+
+def load_icon_info(path=ICONS_PATH):
+    """{emoji: (label, category)} from the icon database, for the display."""
+    with open(path, encoding="utf-8-sig") as handle:
+        icons = json.load(handle)["icons"]
+    return {
+        icon["emoji"].strip(): (icon.get("label") or "", icon.get("category") or "")
+        for icon in icons
+    }
+
+
+ICON_INFO = load_icon_info()
+
+
+def icon_info(char):
+    """Label and category of an emoji from icons.json; ("", "") for fallback emoji."""
+    return ICON_INFO.get(char, ("", ""))
 # Words the researchers listed must never be skipped as filler.
 IGNORED_SPEECH_WORDS.difference_update(word for term in ICON_TERMS for word in term.split())
 MAX_PHRASE_WORDS = max([MAX_PHRASE_WORDS] + [len(term.split()) for term in ICON_TERMS])
