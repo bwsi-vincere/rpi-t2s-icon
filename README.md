@@ -110,7 +110,7 @@ The settings block is at the top of `main.py`.
 | `BUTTON_PIN`, `BUTTON_WIRING` | `17`, `"external-pull-up"` | Must match the circuit in section 1 |
 | `LED_PIN` | `27` | `None` if no LED is connected |
 | `SHUTDOWN_HOLD_SECONDS` | `10` | Hold the button this long to shut down; `None` turns it off |
-| `FULLSCREEN` | automatic | Fullscreen on the Pi, windowed on a PC. Escape leaves fullscreen |
+| `FULLSCREEN` | automatic | Fullscreen on the Pi, with the desktop taskbar hidden. Escape leaves fullscreen and brings the taskbar back. Windowed on a PC |
 | `WINDOW_SIZE` | `"1024x600"` | Window size on a PC. On the Pi the app fills the screen, and the layout scales to the screen's resolution |
 | `HIDE_CURSOR` | automatic | Hides the mouse pointer on the Pi |
 | `MIC_RETRIES`, `MIC_RETRY_SECONDS` | `30`, `2` | At boot, keeps looking for the USB microphone for about a minute |
@@ -173,7 +173,7 @@ After the reboot, the Pi goes straight to the desktop without asking for a passw
 - writes `~/.local/bin/hear-start`, which runs `main.py` with this `.venv`, writes all output to `logs/autostart.log`, and restarts the app 5 seconds after a crash;
 - writes `~/.config/autostart/hear.desktop`, which runs `hear-start` when the desktop starts.
 
-Closing the app (Escape, then the window's close button) does not restart it; reboot to open it again. Use `--no-system` to change only the autostart files and leave the Pi settings alone, and `--remove` to stop opening the app at boot. Move the project folder to a path without spaces before running the script.
+Press Escape to leave fullscreen; the taskbar comes back, and you can close the window from there. Closing it does not restart it; reboot to open it again. Use `--no-system` to change only the autostart files and leave the Pi settings alone, and `--remove` to stop opening the app at boot. Move the project folder to a path without spaces before running the script.
 
 ## 10. Troubleshooting
 

@@ -6,11 +6,13 @@ transcribed by the final engine (Whisper by default) and every recognized
 word or phrase that maps to an emoji is shown in an ordered strip.
 """
 
+import atexit
 import collections
 import csv
 import json
 import os
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -44,6 +46,56 @@ def running_on_pi():
             return "raspberry pi" in model.read().lower()
     except OSError:
         return False
+
+
+_PANEL_NAMES = {"wf-panel-pi", "lxpanel"}  # Wayland and X11 taskbars on Raspberry Pi OS
+_stopped_panels = []
+
+
+def hide_desktop_panel():
+    """Stop the Pi taskbar so the fullscreen window covers the whole screen.
+
+    The desktop restarts the bar through lwrespawn, so that watcher is stopped
+    too. ``restore_desktop_panel`` brings the bar back.
+    """
+    if not running_on_pi():
+        return
+    try:
+        listing = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True,
+                                 text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Could not hide the taskbar: {exc}")
+        return
+    supervisors, panels = [], []
+    for line in listing.stdout.splitlines()[1:]:
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        pid, args = int(parts[0]), parts[1]
+        bases = {os.path.basename(token) for token in args.split()}
+        if not bases & _PANEL_NAMES:
+            continue
+        (supervisors if "lwrespawn" in bases else panels).append((pid, bases & _PANEL_NAMES))
+    for pid, names in supervisors + panels:
+        for name in names - {"lwrespawn"}:
+            if name not in _stopped_panels:
+                _stopped_panels.append(name)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def restore_desktop_panel():
+    """Start the taskbar again after ``hide_desktop_panel``."""
+    global _stopped_panels
+    names, _stopped_panels = _stopped_panels, []
+    for name in names:
+        try:
+            subprocess.Popen([name], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            print(f"Could not restore the taskbar ({name}): {exc}")
 
 
 # --- CONFIGURATION ---
@@ -111,7 +163,11 @@ class VisualAidApp:
         self.root.configure(bg=ui.BG)
         if FULLSCREEN:
             self.root.attributes("-fullscreen", True)
-        self.root.bind("<Escape>", lambda _e: self.root.attributes("-fullscreen", False))
+            atexit.register(restore_desktop_panel)
+            hide_desktop_panel()
+            # The desktop can restart the bar once before its watcher is gone.
+            self.root.after(1500, hide_desktop_panel)
+        self.root.bind("<Escape>", self.leave_fullscreen)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.message_queue = queue.Queue()
@@ -213,10 +269,16 @@ class VisualAidApp:
             self.recording.clear()
             self.message_queue.put(("status", "Processing..."))
 
+    def leave_fullscreen(self, _event=None):
+        """Escape: leave fullscreen and put the taskbar back."""
+        self.root.attributes("-fullscreen", False)
+        restore_desktop_panel()
+
     def on_close(self):
         self.running = False
         self.recording.clear()
         self.job_queue.put(None)
+        restore_desktop_panel()
         if self.gpio_button is not None:
             self.gpio_button.close()
         if self.led is not None:
