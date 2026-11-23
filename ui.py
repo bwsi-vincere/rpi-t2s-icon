@@ -1,4 +1,7 @@
-"""Child-friendly widgets for the 800x480 H.E.A.R. display.
+"""Child-friendly widgets for the H.E.A.R. display.
+
+Sizes are written for an 800x480 screen and multiplied by ``SCALE`` (set by
+``fix_scaling``), so the same layout fills a 1024x600 7" panel.
 
 Bright, high-contrast and calm: a header with the app state and battery,
 the sentence with its keywords coloured like their picture cards, and a
@@ -64,13 +67,28 @@ PREFERRED_FONTS = ("Andika", "Comic Neue", "Nunito", "Atkinson Hyperlegible",
                    "DejaVu Sans", "Segoe UI", "Arial")
 
 
-def fix_scaling(root):
-    """Size fonts for 96 DPI whatever the screen reports.
+BASE_SIZE = (800, 480)
+SCALE = 1.0
 
-    The layout is drawn in pixels for an 800x480 panel; small HDMI LCDs and
-    HiDPI laptops report a large DPI, which would make point-sized text overflow.
+
+def px(value):
+    """A size from the 800x480 design, in pixels on this screen."""
+    return round(value * SCALE)
+
+
+def layout_scale(width, height):
+    return min(width / BASE_SIZE[0], height / BASE_SIZE[1])
+
+
+def fix_scaling(root, scale=1.0):
+    """Size fonts and drawings for this screen whatever DPI it reports.
+
+    Small HDMI LCDs and HiDPI laptops report a large DPI, which would make
+    point-sized text overflow, so fonts are pinned to 96 DPI times ``scale``.
     """
-    root.tk.call("tk", "scaling", 96 / 72)
+    global SCALE
+    SCALE = scale
+    root.tk.call("tk", "scaling", 96 / 72 * scale)
 
 
 def pick_font(root):
@@ -97,23 +115,23 @@ class Header(tk.Frame):
     """App name on the left, state pill in the middle, battery on the right."""
 
     def __init__(self, master, font_family):
-        super().__init__(master, bg=HEADER_BG, height=54)
+        super().__init__(master, bg=HEADER_BG, height=px(54))
         self.pack_propagate(False)
         left = tk.Frame(self, bg=HEADER_BG)
-        left.pack(side="left", padx=(12, 0))
-        logo = emoji_render.get_emoji_image("\U0001F9BB", 34, master=self)  # ear with hearing aid
+        left.pack(side="left", padx=(px(12), 0))
+        logo = emoji_render.get_emoji_image("\U0001F9BB", px(34), master=self)  # ear with hearing aid
         if logo is not None:
             icon = tk.Label(left, image=logo, bg=HEADER_BG)
             icon.image = logo
             icon.pack(side="left")
         tk.Label(left, text="H.E.A.R.", font=(font_family, 20, "bold"),
-                 fg=HEADER_FG, bg=HEADER_BG).pack(side="left", padx=(6, 0))
+                 fg=HEADER_FG, bg=HEADER_BG).pack(side="left", padx=(px(6), 0))
 
         self.battery = BatteryIndicator(self, font_family)
-        self.battery.pack(side="right", padx=(0, 12))
+        self.battery.pack(side="right", padx=(0, px(12)))
 
         self.pill = tk.Label(self, text="", font=(font_family, 15, "bold"),
-                             fg=HEADER_FG, padx=16, pady=3)
+                             fg=HEADER_FG, padx=px(16), pady=px(3))
         self.pill.place(relx=0.5, rely=0.5, anchor="center")
 
     def set_state(self, state):
@@ -127,7 +145,7 @@ class BatteryIndicator(tk.Canvas):
     LOW = 20
 
     def __init__(self, master, font_family):
-        super().__init__(master, width=136, height=36, bg=HEADER_BG, highlightthickness=0)
+        super().__init__(master, width=px(136), height=px(36), bg=HEADER_BG, highlightthickness=0)
         self.font = (font_family, 14, "bold")
         self.percent = None
         self.charging = None
@@ -138,24 +156,26 @@ class BatteryIndicator(tk.Canvas):
         self.percent, self.charging = percent, charging
         self.draw()
 
+    def _outline(self, colour):
+        self.create_rectangle(px(8), px(9), px(50), px(27), outline=colour, width=max(2, px(2)))
+        self.create_rectangle(px(50), px(14), px(54), px(22), outline=colour, fill=colour)
+
     def draw(self):
         self.delete("all")
         if self.percent is None:
-            self.create_text(84, 18, text="--%", font=self.font, fill="#C8D3E6")
-            self.create_rectangle(8, 9, 50, 27, outline="#C8D3E6", width=2)
-            self.create_rectangle(50, 14, 54, 22, outline="#C8D3E6", fill="#C8D3E6")
+            self._outline("#C8D3E6")
+            self.create_text(px(84), px(18), text="--%", font=self.font, fill="#C8D3E6")
             return
         percent = self.percent
         colour = "#43C463" if percent > 50 else "#FFC233" if percent > self.LOW else "#FF5A4E"
-        self.create_rectangle(8, 9, 50, 27, outline=HEADER_FG, width=2)
-        self.create_rectangle(50, 14, 54, 22, outline=HEADER_FG, fill=HEADER_FG)
+        self._outline(HEADER_FG)
         if self.visible_fill:
-            width = max(2, round(38 * percent / 100))
-            self.create_rectangle(11, 12, 11 + width, 24, outline="", fill=colour)
+            width = max(2, round(px(38) * percent / 100))
+            self.create_rectangle(px(11), px(12), px(11) + width, px(24), outline="", fill=colour)
         if self.charging:
-            self.create_polygon(31, 10, 23, 19, 29, 19, 26, 26, 35, 16, 29, 16,
-                                fill=HEADER_FG, outline=HEADER_BG)
-        self.create_text(96, 18, text=f"{percent:.1f}%", font=self.font, fill=HEADER_FG)
+            bolt = (31, 10, 23, 19, 29, 19, 26, 26, 35, 16, 29, 16)
+            self.create_polygon(*(px(v) for v in bolt), fill=HEADER_FG, outline=HEADER_BG)
+        self.create_text(px(96), px(18), text=f"{percent:.1f}%", font=self.font, fill=HEADER_FG)
 
     def tick(self, now):
         """Blink the fill when low and not charging."""
@@ -170,12 +190,12 @@ class Transcript(tk.Frame):
     """The spoken sentence, large, with matched words coloured like their cards."""
 
     def __init__(self, master, font_family, height=118):
-        super().__init__(master, bg=BG, height=height)
+        super().__init__(master, bg=BG, height=px(height))
         self.pack_propagate(False)
         self.font_family = font_family
         self.text = tk.Text(
             self, bg=BG, fg=TEXT_FG, bd=0, highlightthickness=0, wrap="word",
-            cursor="arrow", takefocus=0, insertwidth=0, padx=16, pady=10,
+            cursor="arrow", takefocus=0, insertwidth=0, padx=px(16), pady=px(10),
             font=(font_family, 28, "bold"),
         )
         self.text.pack(fill="both", expand=True)
@@ -237,7 +257,7 @@ class Stage(tk.Canvas):
     MAX_CARDS = 12
 
     def __init__(self, master, font_family, width=800, height=262):
-        super().__init__(master, bg=BG, highlightthickness=0, width=width, height=height)
+        super().__init__(master, bg=BG, highlightthickness=0, width=px(width), height=px(height))
         self.font_family = font_family
         self.mode = None
         self.state_colour = STATE_STYLES["ready"][2]
@@ -271,26 +291,31 @@ class Stage(tk.Canvas):
         width, height = self.size()
         cx, cy = width / 2, height / 2
         for _ in range(2):
-            self.rings.append(self.create_oval(cx, cy, cx, cy, outline=self.state_colour, width=4))
-        self.create_oval(cx - 82, cy - 82, cx + 82, cy + 82, fill="#FFFFFF", outline="")
-        self._image(cx, cy, "\U0001F3A4", 118, fallback="MIC")
+            self.rings.append(self.create_oval(cx, cy, cx, cy, outline=self.state_colour, width=px(4)))
+        r = px(82)
+        self.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#FFFFFF", outline="")
+        self._image(cx, cy, "\U0001F3A4", px(118), fallback="MIC")
 
     def show_thinking(self):
         self._reset("thinking", STATE_STYLES["thinking"][2])
         width, height = self.size()
-        cx, cy = width / 2, height / 2 - 18
-        self._image(cx, cy, "\U0001F914", 112, fallback="...")  # thinking face
+        cx, cy = width / 2, height / 2 - px(18)
+        self._image(cx, cy, "\U0001F914", px(112), fallback="...")  # thinking face
+        dot = px(10)
         for i in range(3):
-            x = cx - 36 + i * 36
-            self.dots.append((self.create_oval(x - 10, cy + 74, x + 10, cy + 94,
-                                               fill=self.state_colour, outline=""), x, cy + 84))
+            x = cx + (i - 1) * px(36)
+            y = cy + px(84)
+            self.dots.append((self.create_oval(x - dot, y - dot, x + dot, y + dot,
+                                               fill=self.state_colour, outline=""), x, y))
 
     def show_picture(self, char, mode="message"):
         self._reset(mode, STATE_STYLES.get(mode, STATE_STYLES["message"])[2])
         width, height = self.size()
         cx, cy = width / 2, height / 2
-        self.create_oval(cx - 80, cy - 80, cx + 80, cy + 80, fill="#FFFFFF", outline=self.state_colour, width=4)
-        self._image(cx, cy, char, 112, fallback="!")
+        r = px(80)
+        self.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#FFFFFF",
+                         outline=self.state_colour, width=px(4))
+        self._image(cx, cy, char, px(112), fallback="!")
 
     def _image(self, x, y, char, size, fallback):
         image = emoji_render.get_emoji_image(char, size, master=self)
@@ -314,9 +339,10 @@ class Stage(tk.Canvas):
         else:
             per_row = math.ceil(count / 2)
             card_w, card_h, image_size, label_size = 118, 114, 66, 13
+        card_w, card_h, image_size = px(card_w), px(card_h), px(image_size)
         rows = math.ceil(count / per_row)
-        gap = 12 if rows == 1 else 8
-        offset = 18 if animate else 0
+        gap = px(12 if rows == 1 else 8)
+        offset = px(18) if animate else 0
         total_h = rows * card_h + (rows - 1) * gap
         top = (height - total_h) / 2 + offset
 
@@ -334,19 +360,22 @@ class Stage(tk.Canvas):
         fill, strong = card_colors(char)
         label, _category = icon_info(char)
         label = label or phrase
-        rounded_rect(self, x1 + 3, y1 + 5, x1 + w + 3, y1 + h + 5, 22, fill=CARD_SHADOW, outline="", tags="cards")
-        rounded_rect(self, x1, y1, x1 + w, y1 + h, 22, fill=fill, outline=strong, width=3, tags="cards")
-        label_h = label_size * 2 + 6
-        image_cy = y1 + (h - label_h) / 2 + 4
+        radius = px(22)
+        rounded_rect(self, x1 + px(3), y1 + px(5), x1 + w + px(3), y1 + h + px(5), radius,
+                     fill=CARD_SHADOW, outline="", tags="cards")
+        rounded_rect(self, x1, y1, x1 + w, y1 + h, radius, fill=fill, outline=strong,
+                     width=px(3), tags="cards")
+        label_h = px(label_size * 2 + 6)
+        image_cy = y1 + (h - label_h) / 2 + px(4)
         image = emoji_render.get_emoji_image(char, image_size, master=self)
         if image is not None:
             self.create_image(x1 + w / 2, image_cy, image=image, tags="cards")
             self._keep = getattr(self, "_keep", [])[-40:] + [image]
-            self.create_text(x1 + w / 2, y1 + h - label_h / 2 - 4, text=label, width=w - 12,
+            self.create_text(x1 + w / 2, y1 + h - label_h / 2 - px(4), text=label, width=w - px(12),
                              justify="center", font=(self.font_family, label_size, "bold"),
                              fill=strong, tags="cards")
         else:  # no picture for this emoji: the word fills the card
-            self.create_text(x1 + w / 2, y1 + h / 2, text=label, width=w - 12, justify="center",
+            self.create_text(x1 + w / 2, y1 + h / 2, text=label, width=w - px(12), justify="center",
                              font=(self.font_family, label_size + 4, "bold"), fill=strong, tags="cards")
 
     # --------------------------------------------------------------- animation
@@ -359,14 +388,15 @@ class Stage(tk.Canvas):
             for i, ring in enumerate(self.rings):
                 phase = (elapsed * speed + i * 0.5) % 1.0
                 boost = 30 * level if self.mode == "listening" else 0
-                radius = 84 + phase * (40 + boost)
+                radius = px(84 + phase * (40 + boost))
                 self.coords(ring, cx - radius, cy - radius, cx + radius, cy + radius)
-                self.itemconfig(ring, width=max(1, round(5 * (1 - phase))))
-        for i, (dot, x, y) in enumerate(self.dots):
-            lift = max(0.0, math.sin(elapsed * 6 - i * 0.9)) * 14
-            self.coords(dot, x - 10, y - 10 - lift, x + 10, y + 10 - lift)
+                self.itemconfig(ring, width=max(1, round(5 * SCALE * (1 - phase))))
+        dot = px(10)
+        for i, (item, x, y) in enumerate(self.dots):
+            lift = max(0.0, math.sin(elapsed * 6 - i * 0.9)) * px(14)
+            self.coords(item, x - dot, y - dot - lift, x + dot, y + dot - lift)
         if self.slide_left > 0:
-            step = min(6, self.slide_left)
+            step = min(px(6), self.slide_left)
             self.move("cards", 0, -step)
             self.slide_left -= step
 
@@ -377,7 +407,9 @@ class LevelMeter(tk.Canvas):
     BARS = 9
 
     def __init__(self, master, height=30):
-        super().__init__(master, width=self.BARS * 12, height=height, bg=BG, highlightthickness=0)
+        self.step = px(12)
+        super().__init__(master, width=self.BARS * self.step, height=px(height), bg=BG,
+                         highlightthickness=0)
         self.level = 0.0
         self.shown = 0.0
         self.active = False
@@ -400,6 +432,6 @@ class LevelMeter(tk.Canvas):
         for i, bar in enumerate(self.bars):
             shape = 0.55 + 0.45 * math.sin(i / (self.BARS - 1) * math.pi)
             wobble = 0.75 + 0.25 * math.sin(now * 11 + i * 1.7)
-            bar_h = 4 + (height - 6) * self.shown * shape * wobble if self.active else 0
-            x = i * 12 + 2
-            self.coords(bar, x, height - bar_h, x + 8, height)
+            bar_h = px(4) + (height - px(6)) * self.shown * shape * wobble if self.active else 0
+            x = i * self.step + px(2)
+            self.coords(bar, x, height - bar_h, x + px(8), height)

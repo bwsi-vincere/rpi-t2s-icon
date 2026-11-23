@@ -51,6 +51,8 @@ FINAL_ENGINE = "whisper-base"  # vosk | whisper-tiny | whisper-base | whisper-sm
 LIVE_PREVIEW = True       # Vosk text while the button is held (needs model/)
 WHISPER_PROMPT = None     # e.g. "toilet, medicine, hungry" to bias vocabulary
 MIC_DEVICE = None         # None = default input, or part of the device name
+MIC_RETRIES = 30          # at boot, keep looking for the USB mic this many times...
+MIC_RETRY_SECONDS = 2     # ...this far apart
 CHUNK_SECONDS = 0.125
 PRE_ROLL_SECONDS = 0.5    # audio kept from just before the press
 TAIL_SECONDS = 0.4        # audio kept after the release
@@ -61,8 +63,9 @@ BUTTON_PIN = 17           # BCM GPIO 17 (physical pin 11); wire it as BUTTON_WIR
 BUTTON_WIRING = "external-pull-up"  # external-pull-up | external-pull-down | internal-pull-up
 LED_PIN = 27              # BCM GPIO 27 (pin 13) -> 220 ohm -> LED -> GND (pin 14); None = no LED
 SHUTDOWN_HOLD_SECONDS = 10  # hold the GPIO button this long to power off safely; None = never
-FULLSCREEN = running_on_pi()  # fills the 4.3" HDMI LCD on the Pi; windowed on a PC
-WINDOW_SIZE = "800x480"   # 4.3" HDMI LCD resolution; change for other panels
+FULLSCREEN = running_on_pi()  # fills the 7" HDMI LCD on the Pi; windowed on a PC
+WINDOW_SIZE = "1024x600"  # 7" HDMI LCD resolution; the layout scales to it (designed at 800x480)
+HIDE_CURSOR = running_on_pi()  # no mouse pointer over the app on the device
 DISPLAY_MODE = "text+icons"  # text+icons | text | icons (the paper compares text+icons with text)
 BATTERY_SOURCE = "auto"   # auto | sysfs | pisugar | max17040 | cw2015 | hat_e | ina219 | windows | demo | none
 BATTERY_CELLS = 1         # Li-ion cells in series: 1 for the 3.7 V battery in the proposal
@@ -125,24 +128,30 @@ class VisualAidApp:
             print("Emoji SVGs not found. Run: python scripts/fetch_openmoji.py")
 
         # --- UI: header, sentence, picture stage, footer ---
-        ui.fix_scaling(root)
+        if FULLSCREEN:
+            width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+        else:
+            width, height = (int(n) for n in WINDOW_SIZE.lower().split("x"))
+        ui.fix_scaling(root, ui.layout_scale(width, height))
+        if HIDE_CURSOR:
+            root.configure(cursor="none")
         font = ui.pick_font(root)
         self.header = ui.Header(root, font)
         self.header.pack(fill="x")
         self.transcript = ui.Transcript(root, font)
         self.transcript.pack(fill="x")
 
-        footer = tk.Frame(root, bg=ui.BG, height=50)
+        footer = tk.Frame(root, bg=ui.BG, height=ui.px(50))
         footer.pack(side="bottom", fill="x")
         footer.pack_propagate(False)
         self.level_meter = ui.LevelMeter(footer)
-        self.level_meter.pack(side="left", padx=(16, 0))
+        self.level_meter.pack(side="left", padx=(ui.px(16), 0))
         # The on-screen button stands in for the GPIO button on a PC; see below.
         self.speak_button = tk.Button(
             footer, text="Hold to speak", font=(font, 15, "bold"),
             fg="#FFFFFF", bg=ui.BUTTON_BG, activeforeground="#FFFFFF",
-            activebackground=ui.BUTTON_ACTIVE, relief="flat", padx=18, pady=4,
-            state=tk.DISABLED, cursor="hand2",
+            activebackground=ui.BUTTON_ACTIVE, relief="flat", padx=ui.px(18), pady=ui.px(4),
+            state=tk.DISABLED, cursor="none" if HIDE_CURSOR else "hand2",
         )
         self.speak_button.bind("<ButtonPress-1>", lambda _e: self.start_recording())
         self.speak_button.bind("<ButtonRelease-1>", lambda _e: self.stop_recording())
@@ -181,7 +190,7 @@ class VisualAidApp:
                 print(f"Status LED unavailable ({exc})")
         self.set_led("blink")  # until the speech engine is ready
         if self.gpio_button is None:
-            self.speak_button.pack(side="right", padx=(0, 14))
+            self.speak_button.pack(side="right", padx=(0, ui.px(14)))
 
         # --- Speech and battery threads ---
         self.stt_thread = threading.Thread(target=self.recognize_speech, daemon=True)
@@ -464,14 +473,21 @@ class VisualAidApp:
             self.message_queue.put(("error", f"Could not load {FINAL_ENGINE}. See terminal."))
             return
 
-        audio = pyaudio.PyAudio()
-        try:
-            stream, rate, frames = self.open_microphone(audio)
-        except Exception as exc:
-            print("Microphone error:", exc)
-            audio.terminate()
-            self.message_queue.put(("error", "Microphone error. Check the USB mic."))
-            return
+        # At boot the USB mic and the audio service can appear after the app starts.
+        # PortAudio only lists devices when it starts, so each attempt starts it again.
+        for attempt in range(MIC_RETRIES + 1):
+            audio = pyaudio.PyAudio()
+            try:
+                stream, rate, frames = self.open_microphone(audio)
+                break
+            except Exception as exc:
+                print("Microphone error:", exc)
+                audio.terminate()
+            if attempt == MIC_RETRIES or not self.running:
+                self.message_queue.put(("error", "Microphone error. Check the USB mic."))
+                return
+            self.message_queue.put(("status", "Waiting for the microphone..."))
+            time.sleep(MIC_RETRY_SECONDS)
 
         worker = threading.Thread(
             target=self.transcribe_worker, args=(final_engine, preview_engine), daemon=True,

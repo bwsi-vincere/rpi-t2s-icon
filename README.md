@@ -1,6 +1,6 @@
 # H.E.A.R. Speech-to-Emoji Visual Aid
 
-Push-to-talk visual aid for the H.E.A.R. project (Hearing Enhancement and Assistance Resource). Hold the push button, speak into the USB microphone, and release: the 4.3" screen shows the transcript and an emoji for each recognized word or phrase. Vosk shows live text while the button is held; Whisper (`whisper-base`) produces the final transcript after release.
+Push-to-talk visual aid for the H.E.A.R. project (Hearing Enhancement and Assistance Resource). Hold the push button, speak into the USB microphone, and release: the 7" screen shows the transcript and an emoji for each recognized word or phrase. Vosk shows live text while the button is held; Whisper (`whisper-base`) produces the final transcript after release.
 
 These steps are for a Raspberry Pi 4 Model B. You log in over SSH and clone the repo with a GitHub SSH key. The app still needs the Pi desktop: Tkinter cannot open a window in an SSH session that has no display.
 
@@ -11,7 +11,7 @@ These steps are for a Raspberry Pi 4 Model B. You log in over SSH and clone the 
 | Push button + 10 kΩ resistor | Resistor from pin 11 (GPIO 17) to pin 1 (3.3 V); button from pin 11 to pin 9 (GND) |
 | 5 mm LED + 220 Ω resistor | Pin 13 (GPIO 27) → 220 Ω → LED long leg; LED short leg → pin 14 (GND) |
 | Mini USB microphone | Any USB port |
-| 4.3" HDMI LCD | Micro-HDMI port 0, the one next to the USB-C power port |
+| 7" HDMI LCD, 1024×600 | Micro-HDMI port 0, the one next to the USB-C power port. If it is a touch screen, also connect its USB touch cable |
 
 Use the 3.3 V pins (1 or 17) only. Connecting a 5 V pin (2 or 4) to a GPIO pin can damage the Pi. Check that your UPS module does not use GPIO 17 or 27.
 
@@ -111,7 +111,9 @@ The settings block is at the top of `main.py`.
 | `LED_PIN` | `27` | `None` if no LED is connected |
 | `SHUTDOWN_HOLD_SECONDS` | `10` | Hold the button this long to shut down; `None` turns it off |
 | `FULLSCREEN` | automatic | Fullscreen on the Pi, windowed on a PC. Escape leaves fullscreen |
-| `WINDOW_SIZE` | `"800x480"` | Change it if your panel has another resolution |
+| `WINDOW_SIZE` | `"1024x600"` | Window size on a PC. On the Pi the app fills the screen, and the layout scales to the screen's resolution |
+| `HIDE_CURSOR` | automatic | Hides the mouse pointer on the Pi |
+| `MIC_RETRIES`, `MIC_RETRY_SECONDS` | `30`, `2` | At boot, keeps looking for the USB microphone for about a minute |
 | `DISPLAY_MODE` | `"text+icons"` | `"text"` hides the pictures and `"icons"` hides the sentence, for comparing text and icons against text alone (section 13) |
 | `BATTERY_SOURCE` | `"auto"` | Where the battery percentage comes from (section 13). `"demo"` cycles fake levels for testing |
 | `BATTERY_CELLS` | `1` | Li-ion cells in series, for voltage-based readings |
@@ -155,14 +157,23 @@ The terminal should show `GPIO button ready on BCM 17 (external-pull-up)` and `S
 - The LED blinks while the app starts or transcribes, stays on while listening, and turns off when it is ready for the next press. It keeps blinking after an error, with the message on screen.
 - To power off, hold the button for 10 seconds. When the screen goes dark or shows "No signal", switch the power off. Because of this, keep each utterance shorter than 10 seconds.
 
-## 9. Start on login
+## 9. Open the app at boot
+
+Check first that `python main.py` works from the desktop Terminal (section 8). Then:
 
 ```bash
 cd ~/rpi-t2s-icon
 .venv/bin/python scripts/install_autostart.py
+sudo reboot
 ```
 
-This writes `~/.config/autostart/hear.desktop` with this folder's paths and the venv's Python. The app starts at the next desktop login. `--remove` deletes the entry.
+After the reboot, the Pi goes straight to the desktop without asking for a password, and the app opens full screen a few seconds later. The script:
+
+- sets **Desktop Autologin**, turns off **screen blanking** and enables **I2C** for the battery level, through `raspi-config`;
+- writes `~/.local/bin/hear-start`, which runs `main.py` with this `.venv`, writes all output to `logs/autostart.log`, and restarts the app 5 seconds after a crash;
+- writes `~/.config/autostart/hear.desktop`, which runs `hear-start` when the desktop starts.
+
+Closing the app (Escape, then the window's close button) does not restart it; reboot to open it again. Use `--no-system` to change only the autostart files and leave the Pi settings alone, and `--remove` to stop opening the app at boot. Move the project folder to a path without spaces before running the script.
 
 ## 10. Troubleshooting
 
@@ -171,7 +182,7 @@ This writes `~/.config/autostart/hear.desktop` with this folder's paths and the 
 | No window | Someone must be logged in on the Pi desktop; `python3-tk` installed. `DISPLAY=:0` only works from SSH when that desktop is on X11 |
 | "Could not load whisper-base" | Internet on the first start, or copy `models/whisper/` from the PC |
 | "Vosk preview disabled" in the terminal | Run `python scripts/fetch_vosk_model.py`, or set `LIVE_PREVIEW = False` |
-| "Microphone error" | USB mic plugged in; `arecord -l`; `python scripts/list_mics.py`; `MIC_DEVICE` |
+| "Microphone error" | USB mic plugged in; `arecord -l`; `python scripts/list_mics.py`; `MIC_DEVICE`. At boot the app waits about a minute for the mic first |
 | "GPIO button unavailable" in the terminal | `sudo apt install python3-gpiozero python3-lgpio`; venv created with `--system-site-packages` |
 | Records by itself, or a press does nothing | `BUTTON_WIRING` does not match the circuit in section 1 |
 | LED never lights | LED long leg toward the resistor and pin 13; `LED_PIN`; terminal shows `Status LED ready on BCM 27` |
@@ -182,8 +193,9 @@ This writes `~/.config/autostart/hear.desktop` with this folder's paths and the 
 | App stops at start with an `icons.json` message | Run `python scripts/check_icons.py`; it shows the line and column of the mistake |
 | `No module named 'skbuild'` or `pip install` fails on `tksvg` | `sudo apt install cmake tcl-dev tk-dev build-essential`, then `pip install scikit-build` and `pip install --no-build-isolation -r requirements.txt` |
 | `ALSA lib ...` lines at start-up | Harmless audio-library messages |
-| No picture or wrong size on the LCD | Follow the panel seller's Raspberry Pi setup notes, then set `WINDOW_SIZE` to the panel resolution |
-| App does not start on login | Run `python main.py` from the Terminal to see the error; check that `~/.config/autostart/hear.desktop` exists |
+| No picture, or the desktop does not fill the 7" LCD | Check Preferences > Screen Configuration shows 1024x600. If not, add ` video=HDMI-A-1:1024x600@60` to the end of the single line in `/boot/firmware/cmdline.txt` and reboot, or follow the panel seller's Raspberry Pi notes |
+| App does not open at boot | Read `logs/autostart.log`; run `~/.local/bin/hear-start` from the desktop Terminal to see the error; check that `~/.config/autostart/hear.desktop` exists and the Pi logs in to the desktop by itself |
+| App keeps restarting | `logs/autostart.log` shows the error each time; fix it, or run `.venv/bin/python scripts/install_autostart.py --remove` while you work on it |
 
 ## 11. Icon database (`icons.json`)
 
