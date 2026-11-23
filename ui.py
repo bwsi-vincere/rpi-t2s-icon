@@ -132,6 +132,7 @@ class BatteryIndicator(tk.Canvas):
         self.percent = None
         self.charging = None
         self.visible_fill = True
+        self.draw()
 
     def set(self, percent, charging):
         self.percent, self.charging = percent, charging

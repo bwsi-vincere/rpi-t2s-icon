@@ -64,7 +64,7 @@ SHUTDOWN_HOLD_SECONDS = 10  # hold the GPIO button this long to power off safely
 FULLSCREEN = running_on_pi()  # fills the 4.3" HDMI LCD on the Pi; windowed on a PC
 WINDOW_SIZE = "800x480"   # 4.3" HDMI LCD resolution; change for other panels
 DISPLAY_MODE = "text+icons"  # text+icons | text | icons (the paper compares text+icons with text)
-BATTERY_SOURCE = "auto"   # auto | sysfs | pisugar | max17040 | ina219 | windows | demo | none
+BATTERY_SOURCE = "auto"   # auto | sysfs | pisugar | max17040 | cw2015 | hat_e | ina219 | windows | demo | none
 BATTERY_CELLS = 1         # Li-ion cells in series: 1 for the 3.7 V battery in the proposal
 BATTERY_POLL_SECONDS = 20
 AUTO_SHUTDOWN_PERCENT = 5  # power off safely when this low and not charging; None = never
@@ -327,10 +327,11 @@ class VisualAidApp:
         monitor = battery.BatteryMonitor(BATTERY_SOURCE, BATTERY_CELLS)
         if monitor.source is None:
             if BATTERY_SOURCE not in (None, "none"):
-                print("Battery level unavailable; see the battery section in README.md")
-            self.message_queue.put(("battery", None, None, None))
+                print("Battery level unavailable:", monitor.detail)
+            self.message_queue.put(("battery", None, None, "unread"))
             return
-        print(f"Battery level from {monitor.source}")
+        cells = f", {monitor.cells}-cell pack" if monitor.source == "ina219" else ""
+        print(f"Battery level from {monitor.source}{cells}")
         while self.running:
             percent, charging = monitor.read()
             self.message_queue.put(("battery", percent, charging, monitor.source))
@@ -338,8 +339,8 @@ class VisualAidApp:
 
     def on_battery(self, percent, charging, source):
         indicator = self.header.battery
-        if source is None:
-            indicator.pack_forget()
+        if source in (None, "unread"):
+            indicator.set(None, None)
             return
         indicator.set(percent, charging)
         if percent is None:

@@ -113,7 +113,7 @@ The settings block is at the top of `main.py`.
 | `FULLSCREEN` | automatic | Fullscreen on the Pi, windowed on a PC. Escape leaves fullscreen |
 | `WINDOW_SIZE` | `"800x480"` | Change it if your panel has another resolution |
 | `DISPLAY_MODE` | `"text+icons"` | `"text"` hides the pictures and `"icons"` hides the sentence, for comparing text and icons against text alone (section 13) |
-| `BATTERY_SOURCE` | `"auto"` | Where the battery percentage comes from (section 13). `"none"` hides it, `"demo"` cycles fake levels for testing |
+| `BATTERY_SOURCE` | `"auto"` | Where the battery percentage comes from (section 13). `"demo"` cycles fake levels for testing |
 | `BATTERY_CELLS` | `1` | Li-ion cells in series, for voltage-based readings |
 | `AUTO_SHUTDOWN_PERCENT` | `5` | Shuts the Pi down cleanly when the battery is this low and not charging; `None` turns it off |
 | `SAVE_RECORDINGS` | `True` | Saves the research data described in section 12 |
@@ -248,16 +248,18 @@ For the comparison of text and icons against text alone, set `DISPLAY_MODE = "te
 
 The battery icon turns yellow at 50 % and red at 20 %, blinks when it is low, and shows a lightning bolt while charging. Below 20 % the footer asks for a charge. At `AUTO_SHUTDOWN_PERCENT` (three readings in a row, not while recording) the Pi shuts down cleanly so the SD card is not damaged when the battery cuts out.
 
-Many UPS boards only light LEDs and give the Pi no battery reading. `BATTERY_SOURCE = "auto"` tries, in order:
+Many UPS boards only light LEDs and give the Pi no battery reading. The icon then shows `--%`, and the terminal prints the reason. `BATTERY_SOURCE = "auto"` tries, in order:
 
 | Source | Hardware | Setup |
 |---|---|---|
 | `sysfs` | UPS with a Linux driver (`/sys/class/power_supply/*/capacity`) | none |
 | `pisugar` | PiSugar 2/3 | install the PiSugar power manager |
-| `max17040` | UPS HAT with a MAX17040/17048 fuel gauge at I2C `0x36` (Geekworm X728, many "UPS HAT" boards) | enable I2C, `pip install smbus2` |
-| `ina219` | UPS HAT with an INA219 at `0x40`–`0x45` (Waveshare UPS HAT), or an INA219 breakout wired across the battery | enable I2C, `pip install smbus2` |
+| `max17040` | UPS HAT with a MAX17040/17048 fuel gauge at I2C `0x36` (Geekworm X7xx) | enable I2C |
+| `cw2015` | Single-cell board with a CW2015 fuel gauge at I2C `0x62` (UPS-Lite and many 3.7 V modules) | enable I2C |
+| `hat_e` | Waveshare UPS HAT (E), I2C `0x2d`, which reports a percentage itself | enable I2C |
+| `ina219` | INA219 at `0x40`–`0x45` (Waveshare UPS HAT, HAT (B) at `0x42`, HAT (C) at `0x43`). A 7.4 V two-cell pack is read as well as a single 3.7 V cell | enable I2C |
 
-Enable I2C with `sudo raspi-config` (Interface Options, I2C), reboot, and check with `i2cdetect -y 1`. Then test the reading with `python battery.py` (or `python battery.py ina219`). If no source works, the battery icon is hidden. With an LED-only UPS board, an INA219 breakout (VIN+ and VIN- in series with the battery positive lead, SDA to pin 3, SCL to pin 5, VCC to 3.3 V) adds a voltage-based percentage. Voltage readings are estimates, and they read a little high while charging.
+No extra Python package is required for I2C. Enable it with `sudo raspi-config` (Interface Options, I2C), reboot, and test with `python battery.py`. It prints the chip it found and the percentage. If the line says no chip answered, run `i2cdetect -y 1`: an empty table means this UPS board has no data connection, only LEDs, and cannot show a real percentage. An INA219 breakout (VIN+ and VIN- in series with the battery positive lead, SDA to pin 3, SCL to pin 5, VCC to 3.3 V) adds a voltage-based percentage. Voltage readings are estimates, and they read a little high while charging.
 
 ## On a PC
 
