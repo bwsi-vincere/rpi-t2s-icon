@@ -153,7 +153,9 @@ Icons come only from `icons.json`, the researchers' database of frequently used 
 - `emoji`: the picture, drawn from the OpenMoji set in `emoji/`. Paste the emoji character itself.
 - `category`: for your own grouping; the app does not use it.
 
-A word that is not in any icon's `terms` shows no icon. Add the words and sentences from your test script, for example "apple", and "not" and "don't" as terms of the "no" icon so "I am not hungry" does not show only the food icon. Longer phrases win over single words, so "thank you" is matched before "thank". Setting `"fallback_to_emoji_names": true` also matches about 2,900 emoji names, which is wider but less predictable.
+The file starts with 196 icons for what teachers and parents say to the children: greetings and answers, questions (what, where, who, why), feelings, daily needs, health and body, hearing and communication (hearing aid, sign language, slow, fast), classroom instructions and objects, play, people, places and travel, food, safety (danger, fire, earthquake, typhoon, flood), weather and time, and colours. Philippine school words are included: CR, comfort room, canteen, recess, flag ceremony, ma'am, sir, seatwork, school service, jeepney, tricycle, merienda and sari-sari store. Every icon has its own emoji, so the icon-recognition test has one answer per picture. A few pictures are symbols to teach once: the arrows for go, come, tomorrow and yesterday, the soon arrow for later, and 100 for test.
+
+Some words are left out on purpose because no emoji shows them clearly: line up, glue, eraser, table, head, please, and numbers. They still appear in the sentence above the strip. Any other word that is not in an icon's `terms` also shows no icon, so add the words and sentences from your test script. The speech models write English only, so Filipino words such as "kain" or "tubig" will not match. Longer phrases win over single words, so "thank you" is matched before "thank" and "don't touch" before "don't". Setting `"fallback_to_emoji_names": true` also matches about 2,900 emoji names, which is wider but less predictable.
 
 After every edit, run:
 
