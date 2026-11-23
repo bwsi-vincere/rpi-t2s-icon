@@ -257,9 +257,9 @@ Many UPS boards only light LEDs and give the Pi no battery reading. The icon the
 | `max17040` | UPS HAT with a MAX17040/17048 fuel gauge at I2C `0x36` (Geekworm X7xx) | enable I2C |
 | `cw2015` | Single-cell board with a CW2015 fuel gauge at I2C `0x62` (UPS-Lite and many 3.7 V modules) | enable I2C |
 | `hat_e` | Waveshare UPS HAT (E), I2C `0x2d`, which reports a percentage itself | enable I2C |
-| `ina219` | INA219 at `0x40`–`0x45` (Waveshare UPS HAT, HAT (B) at `0x42`, HAT (C) at `0x43`). A 7.4 V two-cell pack is read as well as a single 3.7 V cell | enable I2C |
+| `ina219` | INA219 at `0x40`–`0x45` (Waveshare UPS HAT (B) at `0x42`). The percentage is the same formula as Waveshare's `INA219.py`: `(voltage - 6) / 2.4 × 100` for the two-cell HAT (B), and `(voltage - 3) / 1.2 × 100` for one cell | enable I2C |
 
-No extra Python package is required for I2C. Enable it with `sudo raspi-config` (Interface Options, I2C), reboot, and test with `python battery.py`. It prints the chip it found and the percentage. If the line says no chip answered, run `i2cdetect -y 1`: an empty table means this UPS board has no data connection, only LEDs, and cannot show a real percentage. An INA219 breakout (VIN+ and VIN- in series with the battery positive lead, SDA to pin 3, SCL to pin 5, VCC to 3.3 V) adds a voltage-based percentage. Voltage readings are estimates, and they read a little high while charging.
+No extra Python package is required for I2C. Enable it with `sudo raspi-config` (Interface Options, I2C), reboot, and test with `python battery.py`. It prints the chip it found and the percentage. If the line says no chip answered, run `i2cdetect -y 1`: an empty table means this UPS board has no data connection, only LEDs, and cannot show a real percentage. An INA219 breakout (VIN+ and VIN- in series with the battery positive lead, SDA to pin 3, SCL to pin 5, VCC to 3.3 V) adds a voltage-based percentage. On a UPS HAT (B), `python battery.py` should print the same percentage as Waveshare's `INA219.py`. That percentage comes from voltage, so it sits higher than the true charge while the pack is charging.
 
 ## On a PC
 

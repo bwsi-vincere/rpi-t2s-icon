@@ -127,7 +127,7 @@ class BatteryIndicator(tk.Canvas):
     LOW = 20
 
     def __init__(self, master, font_family):
-        super().__init__(master, width=118, height=36, bg=HEADER_BG, highlightthickness=0)
+        super().__init__(master, width=136, height=36, bg=HEADER_BG, highlightthickness=0)
         self.font = (font_family, 14, "bold")
         self.percent = None
         self.charging = None
@@ -155,7 +155,7 @@ class BatteryIndicator(tk.Canvas):
         if self.charging:
             self.create_polygon(31, 10, 23, 19, 29, 19, 26, 26, 35, 16, 29, 16,
                                 fill=HEADER_FG, outline=HEADER_BG)
-        self.create_text(86, 18, text=f"{percent:.0f}%", font=self.font, fill=HEADER_FG)
+        self.create_text(96, 18, text=f"{percent:.1f}%", font=self.font, fill=HEADER_FG)
 
     def tick(self, now):
         """Blink the fill when low and not charging."""

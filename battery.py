@@ -55,6 +55,17 @@ def voltage_to_percent(volts, cells=1):
     return 0.0
 
 
+def waveshare_percent(volts, cells):
+    """Percentage from Waveshare's INA219.py: 3.0 V per cell is 0%, 4.2 V is 100%.
+
+    For the two-cell UPS HAT (B) this is ``(bus_voltage - 6) / 2.4 * 100``.
+    """
+    span = 1.2 * cells
+    if span <= 0:
+        return 0.0
+    return max(0.0, min(100.0, (volts - 3.0 * cells) / span * 100.0))
+
+
 def cells_for_pack_voltage(volts):
     """1 for a single 3.7 V cell, 2 for a 7.4 V pack, or None if this is not a battery."""
     if 2.8 <= volts <= 4.45:
@@ -106,6 +117,9 @@ class _LinuxI2C:
     def read_word_data(self, address, register):
         data = self._transfer(address, bytes([register]), 2)
         return data[0] | (data[1] << 8)  # first byte received is the low byte, as in smbus
+
+    def write_i2c_block_data(self, address, register, data):
+        self._transfer(address, bytes([register, *data]), 0)
 
 
 def _open_i2c():
@@ -260,7 +274,7 @@ class BatteryMonitor:
             return False
         for address in INA219_ADDRESSES:
             try:
-                volts = self._ina219_volts(address)
+                volts = self._ina219_bus_volts(address)
             except OSError:
                 continue
             cells = cells_for_pack_voltage(volts)
@@ -287,12 +301,7 @@ class BatteryMonitor:
             return None, None
         if percent is None:
             return None, charging
-        percent = max(0.0, min(100.0, percent))
-        if self.source in ("ina219",):
-            # Voltage jumps with load; show the median of the last readings.
-            self._history = (self._history + [percent])[-5:]
-            percent = sorted(self._history)[len(self._history) // 2]
-        return percent, charging
+        return max(0.0, min(100.0, percent)), charging
 
     def _read_demo(self):
         levels = (100, 82, 64, 45, 28, 18, 9, 4)
@@ -338,13 +347,13 @@ class BatteryMonitor:
         return percent, current > 0
 
     def _read_ina219(self):
+        """Same registers and percentage as Waveshare UPS HAT (B) INA219.py."""
         volts = self._ina219_volts(self._address)
-        shunt = _read_word_be(self._bus, self._address, 0x01)
-        if shunt & 0x8000:
-            shunt -= 1 << 16
-        # Shunt voltage is signed: positive while current flows into the battery.
-        charging = shunt * 10e-6 > 0.0005
-        return voltage_to_percent(volts, self.cells), charging
+        current = _read_word_be(self._bus, self._address, 0x04)
+        if current > 32767:
+            current -= 65535  # same signed conversion as the Waveshare script
+        # Their script: positive current is charging, negative is powering the Pi.
+        return waveshare_percent(volts, self.cells), current > 0
 
     def _read_windows(self):
         status = self._windows_status()
@@ -353,9 +362,25 @@ class BatteryMonitor:
         return float(status.BatteryLifePercent), bool(status.BatteryFlag & 8) or status.ACLineStatus == 1
 
     # ------------------------------------------------------------------ helpers
-    def _ina219_volts(self, address):
+    def _ina219_configure(self, address):
+        """Waveshare set_calibration_32V_2A: cal 4096, 32 V range, 12-bit, 32 samples."""
+        config = (0x01 << 13) | (0x03 << 11) | (0x0D << 7) | (0x0D << 3) | 0x07
+
+        def payload(value):
+            return [(value >> 8) & 0xFF, value & 0xFF]
+
+        self._bus.write_i2c_block_data(address, 0x05, payload(4096))
+        self._bus.write_i2c_block_data(address, 0x00, payload(config))
+
+    def _ina219_bus_volts(self, address):
         raw = _read_word_be(self._bus, address, 0x02)
         return (raw >> 3) * 0.004
+
+    def _ina219_volts(self, address):
+        # getBusVoltage_V rewrites calibration and discards the first sample.
+        self._ina219_configure(address)
+        self._ina219_bus_volts(address)
+        return self._ina219_bus_volts(address)
 
     @staticmethod
     def _pisugar(command):
@@ -394,5 +419,5 @@ if __name__ == "__main__":
     for _ in range(5):
         percent, charging = monitor.read()
         state = {True: "charging", False: "on battery", None: "charging unknown"}[charging]
-        print(f"  {percent:.0f}%  {state}" if percent is not None else "  no reading")
+        print(f"  {percent:.1f}%  {state}" if percent is not None else "  no reading")
         time.sleep(1)
