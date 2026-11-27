@@ -111,6 +111,8 @@ MIC_DEVICE = None         # None = default input, or part of the device name
 MIC_RETRIES = 30          # at boot, keep looking for the USB mic this many times...
 MIC_RETRY_SECONDS = 2     # ...this far apart
 CHUNK_SECONDS = 0.125
+PREVIEW_INTERVAL_SECONDS = 0.5  # live text; updating faster stalls a long sentence on the Pi
+MAX_SPEECH_SECONDS = 60          # a hold longer than this ends by itself, so the Pi cannot wedge
 PRE_ROLL_SECONDS = 0.5    # audio kept from just before the press
 TAIL_SECONDS = 0.4        # audio kept after the release
 MIN_SPEECH_SECONDS = 0.3
@@ -186,9 +188,9 @@ class VisualAidApp:
         self.trial = {}  # perf_counter times of the current press, release and screen updates
         self.button_lock = threading.Lock()
         self.button_down_at = None
-        self.tap_generation = 0  # bumped on press and release, so a late timer cannot start speech
         self.short_taps = 0
         self.last_tap_at = 0.0
+        self.discard_recording = False  # a shutdown tap throws away the audio it just started
         self.state = "loading"
         self.battery_low_readings = 0
 
@@ -266,40 +268,35 @@ class VisualAidApp:
 
     # ------------------------------------------------------------------ control
     def on_button_pressed(self):
-        """A press may become speech or one of the shutdown taps. Any thread."""
+        """Start capturing at once, and light the LED. Any thread."""
         with self.button_lock:
             self.button_down_at = time.monotonic()
-            self.tap_generation += 1
-            generation = self.tap_generation
-        timer = threading.Timer(SHUTDOWN_TAP_SECONDS, self._begin_hold, args=(generation,))
-        timer.daemon = True
-        timer.start()
-
-    def _begin_hold(self, generation):
-        """The press outlasted a tap, so it is speech and the tap count starts over."""
-        with self.button_lock:
-            if generation != self.tap_generation or self.button_down_at is None:
-                return
-            self.short_taps = 0
+            self.short_taps = 0 if self.recording.is_set() else self.short_taps
+        self.discard_recording = False
         self.start_recording()
 
     def on_button_released(self):
-        """Release ends speech, or counts a quick tap toward shutdown. Any thread."""
-        speaking = False
+        """A quick release counts toward shutdown; holding speaks. Any thread."""
         with self.button_lock:
             down = self.button_down_at
             self.button_down_at = None
-            self.tap_generation += 1  # the hold timer must not start speech after this
             if down is None:
                 return
             held = time.monotonic() - down
-            speaking = self.recording.is_set()
-            if speaking:
-                self.short_taps = 0
-            elif SHUTDOWN_TAPS and held < SHUTDOWN_TAP_SECONDS:
+        if not self.recording.is_set():
+            if SHUTDOWN_TAPS and held < SHUTDOWN_TAP_SECONDS:
                 self._count_tap()
-        if speaking:
-            self.stop_recording()
+            return
+        if SHUTDOWN_TAPS and held < SHUTDOWN_TAP_SECONDS:
+            # Too short to be speech. Drop it so five taps do not make five transcripts.
+            self.discard_recording = True
+            self.recording.clear()
+            self.set_led("off")
+            self._count_tap()
+            return
+        self.short_taps = 0
+        self.stop_recording()
+        self.set_led("blink")
 
     def _count_tap(self):
         """Count one quick press. Call with ``button_lock`` held."""
@@ -321,6 +318,7 @@ class VisualAidApp:
         if self.ready and not self.recording.is_set() and not self.transcribing.is_set():
             self.trial = {"pressed": time.perf_counter()}
             self.recording.set()
+            self.set_led("on")
 
     def stop_recording(self):
         """Finish capturing speech. Safe to call from any thread."""
@@ -399,57 +397,70 @@ class VisualAidApp:
 
     def process_queue(self):
         """Drain messages from the speech and battery threads and update the UI."""
+        batch = []
         try:
             while True:
-                message = self.message_queue.get_nowait()
-                kind = message[0]
-                if kind == "ready":
-                    self.ready = True
-                    self.show_idle(message[1])
-                    self.set_led("off")
-                elif kind == "recording_started":
-                    self.transcript.show("")
-                    self.stage.show_microphone("listening")
-                    self.set_state("listening", "Listening... let go when you finish")
-                    self.set_led("on")
-                elif kind == "partial":
-                    text_shown, icons_shown = self.update_ui(message[1], message[2], live=True)
-                    self.trial.setdefault("live_text", text_shown)
-                    if icons_shown is not None:
-                        self.trial.setdefault("live_icons", icons_shown)
-                elif kind == "level":
-                    self.level_meter.set_level(message[1])
-                    self.stage.level = message[1]
-                elif kind == "transcript":
-                    text_shown, icons_shown = self.update_ui(message[1], message[2])
-                    self.set_state("result", "Hold the button to speak again")
-                    self.set_led("off")
-                    if message[3] is not None:
-                        self.log_response_times(message[3], message[1], message[2],
-                                                text_shown, icons_shown)
-                elif kind == "transcribing":
-                    if self.stage.mode != "cards":
-                        self.stage.show_thinking()
-                    self.set_state("thinking", "Thinking...")
-                    self.set_led("blink")
-                elif kind == "no_speech":
-                    self.show_message(message[1] if len(message) > 1 else "No speech detected. Try again.")
-                    self.set_led("off")
-                elif kind == "status":
-                    self.status_label.config(text=message[1])
-                elif kind == "battery":
-                    self.on_battery(*message[1:])
-                elif kind == "error":
-                    self.ready = False
-                    self.stage.show_picture("\u26A0\uFE0F", "error")  # warning sign
-                    self.transcript.show(message[1], muted=True)
-                    self.set_state("error", "Ask a grown-up to check the device")
-                    self.set_led("blink")
-                elif kind == "shutdown":
-                    self.shutdown()
-                    return
+                batch.append(self.message_queue.get_nowait())
         except queue.Empty:
             pass
+        # A release must reach the screen even when live updates are waiting.
+        if any(item[0] in ("transcribing", "transcript", "no_speech", "error") for item in batch):
+            batch = [item for item in batch if item[0] != "partial"]
+        for message in batch:
+            kind = message[0]
+            if kind == "ready":
+                self.ready = True
+                self.show_idle(message[1])
+                self.set_led("off")
+            elif kind == "recording_started":
+                if not self.recording.is_set() or self.discard_recording:
+                    continue  # the press was a tap and already ended
+                self.transcript.show("")
+                self.stage.show_microphone("listening")
+                self.set_state("listening", "Listening... let go when you finish")
+                self.set_led("on")
+            elif kind == "abort_listen":
+                if self.state == "listening":
+                    self.show_idle(IDLE_TEXT)
+                self.set_led("off")
+            elif kind == "partial":
+                if self.state != "listening":
+                    continue  # a release already moved on; drawing this would bring Listening back
+                text_shown, icons_shown = self.update_ui(message[1], message[2], live=True)
+                self.trial.setdefault("live_text", text_shown)
+                if icons_shown is not None:
+                    self.trial.setdefault("live_icons", icons_shown)
+            elif kind == "level":
+                self.level_meter.set_level(message[1])
+                self.stage.level = message[1]
+            elif kind == "transcript":
+                text_shown, icons_shown = self.update_ui(message[1], message[2])
+                self.set_state("result", "Hold the button to speak again")
+                self.set_led("off")
+                if message[3] is not None:
+                    self.log_response_times(message[3], message[1], message[2],
+                                            text_shown, icons_shown)
+            elif kind == "transcribing":
+                if self.stage.mode != "cards":
+                    self.stage.show_thinking()
+                self.set_state("thinking", "Thinking...")
+                self.set_led("blink")
+            elif kind == "no_speech":
+                self.show_message(message[1] if len(message) > 1 else "No speech detected. Try again.")
+                self.set_led("off")
+            elif kind == "status":
+                self.status_label.config(text=message[1])
+            elif kind == "battery":
+                self.on_battery(*message[1:])
+            elif kind == "error":
+                self.ready = False
+                self.stage.show_picture("\u26A0\uFE0F", "error")  # warning sign
+                self.transcript.show(message[1], muted=True)
+                self.set_state("error", "Ask a grown-up to check the device")
+                self.set_led("blink")
+            elif kind == "shutdown":
+                self.shutdown()
+                return
         if self.running:
             self.root.after(50, self.process_queue)
 
@@ -622,25 +633,37 @@ class VisualAidApp:
 
         pre_roll = collections.deque(maxlen=max(1, round(PRE_ROLL_SECONDS / CHUNK_SECONDS)))
         tail_chunks = max(1, round(TAIL_SECONDS / CHUNK_SECONDS))
+        preview_every = max(1, round(PREVIEW_INTERVAL_SECONDS / CHUNK_SECONDS))
         state = "idle"
         tail_left = 0
         chunks = []
         recognizer = None
         preview_parts = []
         last_sent = None
+        chunks_since_preview = 0
+        speech_started = None
 
         while self.running:
             try:
                 data = stream.read(frames, exception_on_overflow=False)
                 held = self.recording.is_set()
+                if (held and state == "recording" and speech_started is not None
+                        and time.monotonic() - speech_started > MAX_SPEECH_SECONDS):
+                    self.stop_recording()  # the button is still down, but the Pi must move on
+                    held = False
                 if held:
                     self.message_queue.put(("level", mic_level(data)))
 
                 if state == "idle":
                     if not held:
+                        if self.discard_recording:
+                            self.discard_recording = False
+                            self.message_queue.put(("abort_listen",))
                         pre_roll.append(data)
                         continue
                     state = "recording"
+                    speech_started = time.monotonic()
+                    chunks_since_preview = preview_every  # show the first words immediately
                     chunks = list(pre_roll) + [data]
                     pre_roll.clear()
                     preview_parts = []
@@ -652,7 +675,19 @@ class VisualAidApp:
                     chunks.append(data)
                     feed = [data]
                     if state == "recording" and not held:
+                        if self.discard_recording:
+                            # A shutdown tap, not a sentence. Do not transcribe it.
+                            self.discard_recording = False
+                            state, chunks, recognizer = "idle", [], None
+                            speech_started = None
+                            self.message_queue.put(("abort_listen",))
+                            continue
+                        # Leave Listening now. Vosk's final result on a long sentence is
+                        # slow, and the screen used to wait for it.
                         state, tail_left = "tail", tail_chunks
+                        self.transcribing.set()
+                        self.message_queue.put(("transcribing",))
+                        self.set_led("blink")
                     elif state == "tail" and held:
                         state = "recording"
                     elif state == "tail":
@@ -662,23 +697,33 @@ class VisualAidApp:
                                 final = json.loads(recognizer.FinalResult()).get("text", "")
                                 preview_parts.append(final)
                             preview_text = " ".join(p for p in preview_parts if p).strip()
-                            self.transcribing.set()
-                            self.message_queue.put(("transcribing",))
+                            if not self.transcribing.is_set():
+                                self.transcribing.set()
+                                self.message_queue.put(("transcribing",))
                             self.job_queue.put((b"".join(chunks), rate, preview_text))
                             state, chunks, recognizer = "idle", [], None
+                            speech_started = None
                             continue
 
                 if recognizer is None:
                     continue
-                partial = ""
+                endpoint = False
                 for piece in feed:
-                    if recognizer.AcceptWaveform(piece):
-                        part = json.loads(recognizer.Result()).get("text", "")
-                        if part:
-                            preview_parts.append(part)
-                        partial = ""
-                    else:
-                        partial = json.loads(recognizer.PartialResult()).get("partial", "")
+                    endpoint = recognizer.AcceptWaveform(piece) or endpoint
+                if endpoint:
+                    part = json.loads(recognizer.Result()).get("text", "")
+                    if part:
+                        preview_parts.append(part)
+                # PartialResult re-decodes the whole utterance, so on a long sentence it
+                # blocks the thread that watches the button. Run it a few times a second,
+                # and never after the button is up.
+                chunks_since_preview += 1
+                partial = ""
+                if state == "recording" and chunks_since_preview >= preview_every:
+                    chunks_since_preview = 0
+                    partial = json.loads(recognizer.PartialResult()).get("partial", "")
+                elif state != "recording":
+                    continue
                 text = " ".join(preview_parts + ([partial] if partial else [])).strip()
                 if text and text != last_sent and state == "recording":
                     last_sent = text
