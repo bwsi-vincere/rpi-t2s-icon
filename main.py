@@ -242,9 +242,13 @@ class VisualAidApp:
                 )
                 # These callbacks run on a gpiozero thread: they only touch
                 # the Event and the queue, never Tk widgets or the LED.
-                self.gpio_button.when_pressed = self.start_recording
-                self.gpio_button.when_released = self.stop_recording
+                self.gpio_button.when_pressed = self.on_gpio_pressed
+                self.gpio_button.when_released = self.on_gpio_released
                 print(f"GPIO button ready on BCM {BUTTON_PIN} ({BUTTON_WIRING})")
+                if self.gpio_button.is_pressed:
+                    # Nobody touches the button at start-up, so this is the wiring.
+                    print(f"WARNING: BCM {BUTTON_PIN} reads pressed while untouched. Check the "
+                          f"10k resistor and button wiring, or BUTTON_WIRING.")
             except Exception as exc:
                 print(f"GPIO button unavailable ({exc}); using on-screen button only")
 
@@ -267,11 +271,22 @@ class VisualAidApp:
         self.root.after(ANIMATION_MS, self.animate)
 
     # ------------------------------------------------------------------ control
+    def on_gpio_pressed(self):
+        print(f"GPIO button pressed (app state: {self.state})")
+        self.start_recording()
+
+    def on_gpio_released(self):
+        print("GPIO button released")
+        self.stop_recording()
+
     def start_recording(self):
         """Begin capturing speech. Safe to call from any thread."""
         if not self.ready:
+            print(f"Press ignored: not ready yet (state: {self.state})")
+            self.message_queue.put(("status", "Still starting up... please wait"))
             return
         if self.transcribing.is_set():
+            print("Press ignored: still transcribing the last recording")
             self.message_queue.put(("status", "Still thinking... press again in a moment"))
             return
         with self.press_lock:
@@ -286,6 +301,15 @@ class VisualAidApp:
             self.trial["released"] = time.perf_counter()
             self.recording.clear()
             self.message_queue.put(("released",))
+
+    def gpio_button_is_up(self):
+        """True only when the hardware button is present and reads released."""
+        if self.gpio_button is None:
+            return False
+        try:
+            return not self.gpio_button.is_pressed
+        except Exception:
+            return False
 
     def leave_fullscreen(self, _event=None):
         """Escape: leave fullscreen and put the taskbar back."""
@@ -370,6 +394,7 @@ class VisualAidApp:
         for message in batch:
             kind = message[0]
             if kind == "ready":
+                print("Ready: hold the button to speak")
                 self.ready = True
                 self.show_idle(message[1])
                 self.set_led("off")
@@ -635,11 +660,21 @@ class VisualAidApp:
         session = 0
         seen_presses = self.presses
         speech_started = None
+        up_reads = 0
 
         while self.running:
             try:
                 data = stream.read(frames, exception_on_overflow=False)
                 held = self.recording.is_set()
+                if held and self.gpio_button_is_up():
+                    # gpiozero can drop the release edge when the contacts bounce.
+                    up_reads += 1
+                    if up_reads >= 2:
+                        print("Button is up but its release was missed; stopping")
+                        self.stop_recording()
+                        held = False
+                else:
+                    up_reads = 0
                 if (held and state == "recording" and speech_started is not None
                         and time.monotonic() - speech_started > MAX_SPEECH_SECONDS):
                     self.stop_recording()  # the button is still down, but the Pi must move on
@@ -715,8 +750,8 @@ class VisualAidApp:
                     recognizer, current = None, None
                 continue
             else:
-                if session != current or recognizer is None:
-                    continue
+                if session != current or recognizer is None or not self.recording.is_set():
+                    continue  # released: drop the backlog so the next press starts fresh
                 data = item[2]
             if recognizer.AcceptWaveform(data):
                 part = json.loads(recognizer.Result()).get("text", "")
