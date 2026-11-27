@@ -140,6 +140,28 @@ BUTTON_WIRING_OPTIONS = {
     "internal-pull-up": {"pull_up": True},
 }
 
+def pi_pin_factory():
+    """The pin driver that can actually reach the header. Shared by the button and LED.
+
+    gpiozero's automatic choice often fails inside a venv, which leaves both
+    the button and the LED dead while the app itself still runs.
+    """
+    if not running_on_pi() or GpioButton is None:
+        return None
+    for module, name in (
+        ("gpiozero.pins.lgpio", "LGPIOFactory"),
+        ("gpiozero.pins.rpigpio", "RPiGPIOFactory"),
+    ):
+        try:
+            factory_cls = getattr(__import__(module, fromlist=[name]), name)
+            factory = factory_cls()
+            print(f"GPIO using {name}")
+            return factory
+        except Exception as exc:
+            print(f"GPIO {name} unavailable ({exc})")
+    return None
+
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RECORDINGS_DIR = os.path.join(BASE_DIR, "recordings")
 LOG_PATH = os.path.join(BASE_DIR, "logs", "transcripts.csv")
@@ -226,24 +248,26 @@ class VisualAidApp:
         self.set_state("loading", "Loading speech engine...")
 
         # --- Hardware button and status LED (optional) ---
+        # Read the button by polling. gpiozero's press/release callbacks run on
+        # the same thread that drives the pins; turning the LED on from that
+        # callback stalls it, so the release never arrives and the LED freezes.
         self.gpio_button = None
+        self.led = None
+        pin_factory = pi_pin_factory()
+        pin_args = {"pin_factory": pin_factory} if pin_factory is not None else {}
         if GpioButton is not None:
             try:
                 self.gpio_button = GpioButton(
-                    BUTTON_PIN, bounce_time=0.05, **BUTTON_WIRING_OPTIONS[BUTTON_WIRING],
+                    BUTTON_PIN, bounce_time=0.05,
+                    **BUTTON_WIRING_OPTIONS[BUTTON_WIRING], **pin_args,
                 )
-                # These callbacks run on a gpiozero thread: they only touch
-                # the Event and the queue, never Tk widgets.
-                self.gpio_button.when_pressed = self.start_recording
-                self.gpio_button.when_released = self.stop_recording
                 print(f"GPIO button ready on BCM {BUTTON_PIN} ({BUTTON_WIRING})")
             except Exception as exc:
                 print(f"GPIO button unavailable ({exc}); using on-screen button only")
 
-        self.led = None
         if GpioLED is not None and LED_PIN is not None:
             try:
-                self.led = GpioLED(LED_PIN)
+                self.led = GpioLED(LED_PIN, **pin_args)
                 print(f"Status LED ready on BCM {LED_PIN}")
             except Exception as exc:
                 print(f"Status LED unavailable ({exc})")
@@ -254,6 +278,8 @@ class VisualAidApp:
         # --- Speech and battery threads ---
         self.stt_thread = threading.Thread(target=self.recognize_speech, daemon=True)
         self.stt_thread.start()
+        if self.gpio_button is not None:
+            threading.Thread(target=self.watch_gpio_button, daemon=True).start()
         threading.Thread(target=self.watch_battery, daemon=True).start()
         self.root.after(50, self.process_queue)
         self.root.after(60, self.animate)
@@ -274,6 +300,24 @@ class VisualAidApp:
             self.set_led("blink")
             self.message_queue.put(("status", "Processing..."))
 
+    def watch_gpio_button(self):
+        """Press starts a recording and lights the LED. Release ends it."""
+        was_down = False
+        while self.running:
+            try:
+                down = bool(self.gpio_button.is_pressed)
+            except Exception as exc:
+                print(f"GPIO button read failed ({exc})")
+                return
+            if down != was_down:
+                print("GPIO button", "down" if down else "up")
+                if down:
+                    self.start_recording()
+                else:
+                    self.stop_recording()
+                was_down = down
+            time.sleep(0.03)
+
     def leave_fullscreen(self, _event=None):
         """Escape: leave fullscreen and put the taskbar back."""
         self.root.attributes("-fullscreen", False)
@@ -291,15 +335,29 @@ class VisualAidApp:
         self.root.destroy()
 
     def set_led(self, state):
-        """Mirror the app state on the status LED: "on", "blink" or "off"."""
+        """Ask for "on", "blink" or "off". Safe from the GPIO and audio threads.
+
+        Only the Tk thread may touch the pin. A press callback that drives the
+        LED itself stalls gpiozero, and the release never arrives.
+        """
+        if threading.current_thread() is threading.main_thread():
+            self._apply_led(state)
+        else:
+            self.message_queue.put(("led", state))
+
+    def _apply_led(self, state):
         if self.led is None:
             return
-        if state == "on":
-            self.led.on()
-        elif state == "blink":
-            self.led.blink(on_time=0.2, off_time=0.2)
-        else:
-            self.led.off()
+        try:
+            if state == "on":
+                self.led.on()
+            elif state == "blink":
+                self.led.blink(on_time=0.2, off_time=0.2)
+            else:
+                self.led.off()
+        except Exception as exc:
+            print(f"Status LED error ({exc})")
+            self.led = None
 
     def request_shutdown(self):
         """Five quick presses. Runs on the button thread."""
@@ -355,7 +413,9 @@ class VisualAidApp:
             batch = [item for item in batch if item[0] != "partial"]
         for message in batch:
             kind = message[0]
-            if kind == "ready":
+            if kind == "led":
+                self._apply_led(message[1])
+            elif kind == "ready":
                 self.ready = True
                 self.show_idle(message[1])
                 self.set_led("off")
