@@ -121,9 +121,6 @@ SAVE_RECORDINGS = True    # recordings/*.wav, logs/transcripts.csv and logs/resp
 BUTTON_PIN = 17           # BCM GPIO 17 (physical pin 11); wire it as BUTTON_WIRING says
 BUTTON_WIRING = "external-pull-up"  # external-pull-up | external-pull-down | internal-pull-up
 LED_PIN = 27              # BCM GPIO 27 (pin 13) -> 220 ohm -> LED -> GND (pin 14); None = no LED
-SHUTDOWN_TAPS = 5            # quick presses of the speak button to power off; None = never
-SHUTDOWN_TAP_SECONDS = 0.45  # a press shorter than this is a tap, not speech
-SHUTDOWN_TAP_GAP_SECONDS = 1.5  # taps further apart than this start the count again
 FULLSCREEN = running_on_pi()  # fills the 7" HDMI LCD on the Pi; windowed on a PC
 WINDOW_SIZE = "1024x600"  # 7" HDMI LCD resolution; the layout scales to it (designed at 800x480)
 HIDE_CURSOR = running_on_pi()  # no mouse pointer over the app on the device
@@ -186,11 +183,6 @@ class VisualAidApp:
         self.recording = threading.Event()
         self.transcribing = threading.Event()
         self.trial = {}  # perf_counter times of the current press, release and screen updates
-        self.button_lock = threading.Lock()
-        self.button_down_at = None
-        self.short_taps = 0
-        self.last_tap_at = 0.0
-        self.discard_recording = False  # a shutdown tap throws away the audio it just started
         self.state = "loading"
         self.battery_low_readings = 0
 
@@ -223,8 +215,8 @@ class VisualAidApp:
             activebackground=ui.BUTTON_ACTIVE, relief="flat", padx=ui.px(18), pady=ui.px(4),
             state=tk.DISABLED, cursor="none" if HIDE_CURSOR else "hand2",
         )
-        self.speak_button.bind("<ButtonPress-1>", lambda _e: self.on_button_pressed())
-        self.speak_button.bind("<ButtonRelease-1>", lambda _e: self.on_button_released())
+        self.speak_button.bind("<ButtonPress-1>", lambda _e: self.start_recording())
+        self.speak_button.bind("<ButtonRelease-1>", lambda _e: self.stop_recording())
         self.status_label = tk.Label(footer, text="", font=(font, 16, "bold"),
                                      fg=ui.MUTED_FG, bg=ui.BG)
         self.status_label.pack(side="left", expand=True)
@@ -242,8 +234,8 @@ class VisualAidApp:
                 )
                 # These callbacks run on a gpiozero thread: they only touch
                 # the Event and the queue, never Tk widgets.
-                self.gpio_button.when_pressed = self.on_button_pressed
-                self.gpio_button.when_released = self.on_button_released
+                self.gpio_button.when_pressed = self.start_recording
+                self.gpio_button.when_released = self.stop_recording
                 print(f"GPIO button ready on BCM {BUTTON_PIN} ({BUTTON_WIRING})")
             except Exception as exc:
                 print(f"GPIO button unavailable ({exc}); using on-screen button only")
@@ -267,52 +259,6 @@ class VisualAidApp:
         self.root.after(60, self.animate)
 
     # ------------------------------------------------------------------ control
-    def on_button_pressed(self):
-        """Start capturing at once, and light the LED. Any thread."""
-        with self.button_lock:
-            self.button_down_at = time.monotonic()
-            self.short_taps = 0 if self.recording.is_set() else self.short_taps
-        self.discard_recording = False
-        self.start_recording()
-
-    def on_button_released(self):
-        """A quick release counts toward shutdown; holding speaks. Any thread."""
-        with self.button_lock:
-            down = self.button_down_at
-            self.button_down_at = None
-            if down is None:
-                return
-            held = time.monotonic() - down
-        if not self.recording.is_set():
-            if SHUTDOWN_TAPS and held < SHUTDOWN_TAP_SECONDS:
-                self._count_tap()
-            return
-        if SHUTDOWN_TAPS and held < SHUTDOWN_TAP_SECONDS:
-            # Too short to be speech. Drop it so five taps do not make five transcripts.
-            self.discard_recording = True
-            self.recording.clear()
-            self.set_led("off")
-            self._count_tap()
-            return
-        self.short_taps = 0
-        self.stop_recording()
-        self.set_led("blink")
-
-    def _count_tap(self):
-        """Count one quick press. Call with ``button_lock`` held."""
-        now = time.monotonic()
-        if now - self.last_tap_at > SHUTDOWN_TAP_GAP_SECONDS:
-            self.short_taps = 0
-        self.short_taps += 1
-        self.last_tap_at = now
-        if self.short_taps >= SHUTDOWN_TAPS:
-            self.short_taps = 0
-            self.request_shutdown()
-            return
-        left = SHUTDOWN_TAPS - self.short_taps
-        noun = "press" if left == 1 else "presses"
-        self.message_queue.put(("status", f"{left} more quick {noun} to shut down"))
-
     def start_recording(self):
         """Begin capturing speech. Safe to call from any thread."""
         if self.ready and not self.recording.is_set() and not self.transcribing.is_set():
@@ -325,6 +271,7 @@ class VisualAidApp:
         if self.recording.is_set():
             self.trial["released"] = time.perf_counter()
             self.recording.clear()
+            self.set_led("blink")
             self.message_queue.put(("status", "Processing..."))
 
     def leave_fullscreen(self, _event=None):
@@ -413,16 +360,10 @@ class VisualAidApp:
                 self.show_idle(message[1])
                 self.set_led("off")
             elif kind == "recording_started":
-                if not self.recording.is_set() or self.discard_recording:
-                    continue  # the press was a tap and already ended
                 self.transcript.show("")
                 self.stage.show_microphone("listening")
                 self.set_state("listening", "Listening... let go when you finish")
                 self.set_led("on")
-            elif kind == "abort_listen":
-                if self.state == "listening":
-                    self.show_idle(IDLE_TEXT)
-                self.set_led("off")
             elif kind == "partial":
                 if self.state != "listening":
                     continue  # a release already moved on; drawing this would bring Listening back
@@ -656,9 +597,6 @@ class VisualAidApp:
 
                 if state == "idle":
                     if not held:
-                        if self.discard_recording:
-                            self.discard_recording = False
-                            self.message_queue.put(("abort_listen",))
                         pre_roll.append(data)
                         continue
                     state = "recording"
@@ -675,13 +613,6 @@ class VisualAidApp:
                     chunks.append(data)
                     feed = [data]
                     if state == "recording" and not held:
-                        if self.discard_recording:
-                            # A shutdown tap, not a sentence. Do not transcribe it.
-                            self.discard_recording = False
-                            state, chunks, recognizer = "idle", [], None
-                            speech_started = None
-                            self.message_queue.put(("abort_listen",))
-                            continue
                         # Leave Listening now. Vosk's final result on a long sentence is
                         # slow, and the screen used to wait for it.
                         state, tail_left = "tail", tail_chunks
