@@ -114,7 +114,9 @@ SAVE_RECORDINGS = True    # recordings/*.wav, logs/transcripts.csv and logs/resp
 BUTTON_PIN = 17           # BCM GPIO 17 (physical pin 11); wire it as BUTTON_WIRING says
 BUTTON_WIRING = "external-pull-up"  # external-pull-up | external-pull-down | internal-pull-up
 LED_PIN = 27              # BCM GPIO 27 (pin 13) -> 220 ohm -> LED -> GND (pin 14); None = no LED
-SHUTDOWN_HOLD_SECONDS = 10  # hold the GPIO button this long to power off safely; None = never
+SHUTDOWN_TAPS = 5            # quick presses of the speak button to power off; None = never
+SHUTDOWN_TAP_SECONDS = 0.45  # a press shorter than this is a tap, not speech
+SHUTDOWN_TAP_GAP_SECONDS = 1.5  # taps further apart than this start the count again
 FULLSCREEN = running_on_pi()  # fills the 7" HDMI LCD on the Pi; windowed on a PC
 WINDOW_SIZE = "1024x600"  # 7" HDMI LCD resolution; the layout scales to it (designed at 800x480)
 HIDE_CURSOR = running_on_pi()  # no mouse pointer over the app on the device
@@ -177,6 +179,11 @@ class VisualAidApp:
         self.recording = threading.Event()
         self.transcribing = threading.Event()
         self.trial = {}  # perf_counter times of the current press, release and screen updates
+        self.button_lock = threading.Lock()
+        self.button_down_at = None
+        self.tap_generation = 0  # bumped on press and release, so a late timer cannot start speech
+        self.short_taps = 0
+        self.last_tap_at = 0.0
         self.state = "loading"
         self.battery_low_readings = 0
 
@@ -209,8 +216,8 @@ class VisualAidApp:
             activebackground=ui.BUTTON_ACTIVE, relief="flat", padx=ui.px(18), pady=ui.px(4),
             state=tk.DISABLED, cursor="none" if HIDE_CURSOR else "hand2",
         )
-        self.speak_button.bind("<ButtonPress-1>", lambda _e: self.start_recording())
-        self.speak_button.bind("<ButtonRelease-1>", lambda _e: self.stop_recording())
+        self.speak_button.bind("<ButtonPress-1>", lambda _e: self.on_button_pressed())
+        self.speak_button.bind("<ButtonRelease-1>", lambda _e: self.on_button_released())
         self.status_label = tk.Label(footer, text="", font=(font, 16, "bold"),
                                      fg=ui.MUTED_FG, bg=ui.BG)
         self.status_label.pack(side="left", expand=True)
@@ -228,11 +235,8 @@ class VisualAidApp:
                 )
                 # These callbacks run on a gpiozero thread: they only touch
                 # the Event and the queue, never Tk widgets.
-                self.gpio_button.when_pressed = self.start_recording
-                self.gpio_button.when_released = self.stop_recording
-                if SHUTDOWN_HOLD_SECONDS:
-                    self.gpio_button.hold_time = SHUTDOWN_HOLD_SECONDS
-                    self.gpio_button.when_held = self.request_shutdown
+                self.gpio_button.when_pressed = self.on_button_pressed
+                self.gpio_button.when_released = self.on_button_released
                 print(f"GPIO button ready on BCM {BUTTON_PIN} ({BUTTON_WIRING})")
             except Exception as exc:
                 print(f"GPIO button unavailable ({exc}); using on-screen button only")
@@ -256,6 +260,57 @@ class VisualAidApp:
         self.root.after(60, self.animate)
 
     # ------------------------------------------------------------------ control
+    def on_button_pressed(self):
+        """A press may become speech or one of the shutdown taps. Any thread."""
+        with self.button_lock:
+            self.button_down_at = time.monotonic()
+            self.tap_generation += 1
+            generation = self.tap_generation
+        timer = threading.Timer(SHUTDOWN_TAP_SECONDS, self._begin_hold, args=(generation,))
+        timer.daemon = True
+        timer.start()
+
+    def _begin_hold(self, generation):
+        """The press outlasted a tap, so it is speech and the tap count starts over."""
+        with self.button_lock:
+            if generation != self.tap_generation or self.button_down_at is None:
+                return
+            self.short_taps = 0
+        self.start_recording()
+
+    def on_button_released(self):
+        """Release ends speech, or counts a quick tap toward shutdown. Any thread."""
+        speaking = False
+        with self.button_lock:
+            down = self.button_down_at
+            self.button_down_at = None
+            self.tap_generation += 1  # the hold timer must not start speech after this
+            if down is None:
+                return
+            held = time.monotonic() - down
+            speaking = self.recording.is_set()
+            if speaking:
+                self.short_taps = 0
+            elif SHUTDOWN_TAPS and held < SHUTDOWN_TAP_SECONDS:
+                self._count_tap()
+        if speaking:
+            self.stop_recording()
+
+    def _count_tap(self):
+        """Count one quick press. Call with ``button_lock`` held."""
+        now = time.monotonic()
+        if now - self.last_tap_at > SHUTDOWN_TAP_GAP_SECONDS:
+            self.short_taps = 0
+        self.short_taps += 1
+        self.last_tap_at = now
+        if self.short_taps >= SHUTDOWN_TAPS:
+            self.short_taps = 0
+            self.request_shutdown()
+            return
+        left = SHUTDOWN_TAPS - self.short_taps
+        noun = "press" if left == 1 else "presses"
+        self.message_queue.put(("status", f"{left} more quick {noun} to shut down"))
+
     def start_recording(self):
         """Begin capturing speech. Safe to call from any thread."""
         if self.ready and not self.recording.is_set() and not self.transcribing.is_set():
@@ -297,7 +352,7 @@ class VisualAidApp:
             self.led.off()
 
     def request_shutdown(self):
-        """Long press on the GPIO button. Runs on a gpiozero thread."""
+        """Five quick presses. Runs on the button thread."""
         self.message_queue.put(("shutdown",))
 
     def shutdown(self):

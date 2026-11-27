@@ -109,7 +109,7 @@ The settings block is at the top of `main.py`.
 | `MIC_DEVICE` | `None` | Default input. Set part of the device name, such as `"USB"`, if the wrong microphone is used |
 | `BUTTON_PIN`, `BUTTON_WIRING` | `17`, `"external-pull-up"` | Must match the circuit in section 1 |
 | `LED_PIN` | `27` | `None` if no LED is connected |
-| `SHUTDOWN_HOLD_SECONDS` | `10` | Hold the button this long to shut down; `None` turns it off |
+| `SHUTDOWN_TAPS` | `5` | Quick presses of the speak button, each within `SHUTDOWN_TAP_GAP_SECONDS`, to shut down. A press longer than `SHUTDOWN_TAP_SECONDS` is speech, not a tap. `None` turns it off |
 | `FULLSCREEN` | automatic | Fullscreen on the Pi, with the desktop taskbar hidden. Escape leaves fullscreen and brings the taskbar back. Windowed on a PC |
 | `WINDOW_SIZE` | `"1024x600"` | Window size on a PC. On the Pi the app fills the screen, and the layout scales to the screen's resolution |
 | `HIDE_CURSOR` | automatic | Hides the mouse pointer on the Pi |
@@ -155,7 +155,7 @@ The terminal should show `GPIO button ready on BCM 17 (external-pull-up)` and `S
 
 - Hold the button, speak, then release. The sentence and picture cards appear after "Thinking...".
 - The LED blinks while the app starts or transcribes, stays on while listening, and turns off when it is ready for the next press. It keeps blinking after an error, with the message on screen.
-- To power off, hold the button for 10 seconds. When the screen goes dark or shows "No signal", switch the power off. Because of this, keep each utterance shorter than 10 seconds.
+- To power off, press the button five times quickly. The footer counts down the remaining presses. Holding the button speaks, as usual, and does not shut down. When the screen goes dark or shows "No signal", switch the power off.
 
 ## 9. Open the app at boot
 
