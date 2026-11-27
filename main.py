@@ -108,6 +108,7 @@ WHISPER_VAD_FILTER = False      # True cuts pauses out first, and can cut words 
 WHISPER_DROP_UNSURE = False     # True drops low-confidence parts, including real mumbled words
 WHISPER_KEEP_CONTEXT = False    # True decodes each part with the one before; repeats phrases
 WHISPER_BEAM_SIZE = 1 if running_on_pi() else 5  # 1 is about 3x faster on the Pi's CPU
+WHISPER_THREADS = 3 if running_on_pi() else 4    # leaves one Pi core for the mic, button and screen
 ANIMATION_MS = 100 if running_on_pi() else 60    # rings, dots and level bars redraw this often
 MIC_DEVICE = None         # None = default input, or part of the device name
 MIC_RETRIES = 30          # at boot, keep looking for the USB mic this many times...
@@ -188,6 +189,10 @@ class VisualAidApp:
         self.state = "loading"
         self.battery_low_readings = 0
         self.live_cards = None
+        self.preview_queue = queue.Queue()
+        self.preview_text = ""
+        self.presses = 0
+        self.press_lock = threading.Lock()
 
         if not emoji_render.assets_available():
             print("Emoji SVGs not found. Run: python scripts/fetch_openmoji.py")
@@ -264,16 +269,23 @@ class VisualAidApp:
     # ------------------------------------------------------------------ control
     def start_recording(self):
         """Begin capturing speech. Safe to call from any thread."""
-        if self.ready and not self.recording.is_set() and not self.transcribing.is_set():
-            self.trial = {"pressed": time.perf_counter()}
-            self.recording.set()
+        if not self.ready:
+            return
+        if self.transcribing.is_set():
+            self.message_queue.put(("status", "Still thinking... press again in a moment"))
+            return
+        with self.press_lock:
+            if not self.recording.is_set():
+                self.trial = {"pressed": time.perf_counter()}
+                self.presses += 1
+                self.recording.set()
 
     def stop_recording(self):
         """Finish capturing speech. Safe to call from any thread."""
         if self.recording.is_set():
             self.trial["released"] = time.perf_counter()
             self.recording.clear()
-            self.message_queue.put(("status", "Processing..."))
+            self.message_queue.put(("released",))
 
     def leave_fullscreen(self, _event=None):
         """Escape: leave fullscreen and put the taskbar back."""
@@ -352,7 +364,8 @@ class VisualAidApp:
         except queue.Empty:
             pass
         # A release must reach the screen even when live updates are waiting.
-        if any(item[0] in ("transcribing", "transcript", "no_speech", "error") for item in batch):
+        if any(item[0] in ("released", "transcribing", "transcript", "no_speech", "error")
+               for item in batch):
             batch = [item for item in batch if item[0] != "partial"]
         for message in batch:
             kind = message[0]
@@ -382,11 +395,15 @@ class VisualAidApp:
                 if message[3] is not None:
                     self.log_response_times(message[3], message[1], message[2],
                                             text_shown, icons_shown)
-            elif kind == "transcribing":
-                if self.stage.mode != "cards":
-                    self.stage.show_thinking()
-                self.set_state("thinking", "Thinking...")
-                self.set_led("blink")
+            elif kind in ("released", "transcribing"):
+                # The release shows Thinking at once; the audio loop confirms it a moment later.
+                if kind == "released" and self.state != "listening":
+                    continue
+                if self.state != "thinking":
+                    if self.stage.mode != "cards":
+                        self.stage.show_thinking()
+                    self.set_state("thinking", "Thinking...")
+                    self.set_led("blink")
             elif kind == "no_speech":
                 self.show_message(message[1] if len(message) > 1 else "No speech detected. Try again.")
                 self.set_led("off")
@@ -516,6 +533,7 @@ class VisualAidApp:
         ))
         return preview, stt_engines.load_engine(
             FINAL_ENGINE, prompt=WHISPER_PROMPT, beam_size=WHISPER_BEAM_SIZE,
+            cpu_threads=WHISPER_THREADS,
             vad_filter=WHISPER_VAD_FILTER,
             drop_unsure=WHISPER_DROP_UNSURE, keep_context=WHISPER_KEEP_CONTEXT,
         )
@@ -604,16 +622,18 @@ class VisualAidApp:
         worker.start()
         self.message_queue.put(("ready", IDLE_TEXT))
 
+        if preview_engine is not None and LIVE_PREVIEW:
+            threading.Thread(target=self.run_preview, args=(preview_engine,), daemon=True).start()
+
+        # This loop only reads the mic and watches the button. Vosk runs on its own
+        # thread: on the Pi it can fall behind, and here that delayed the release.
         pre_roll = collections.deque(maxlen=max(1, round(PRE_ROLL_SECONDS / CHUNK_SECONDS)))
         tail_chunks = max(1, round(TAIL_SECONDS / CHUNK_SECONDS))
-        preview_every = max(1, round(PREVIEW_INTERVAL_SECONDS / CHUNK_SECONDS))
         state = "idle"
         tail_left = 0
         chunks = []
-        recognizer = None
-        preview_parts = []
-        last_sent = None
-        chunks_since_preview = 0
+        session = 0
+        seen_presses = self.presses
         speech_started = None
 
         while self.running:
@@ -630,66 +650,42 @@ class VisualAidApp:
                 if state == "idle":
                     if not held:
                         pre_roll.append(data)
+                        with self.press_lock:
+                            presses, down = self.presses, self.recording.is_set()
+                        if presses != seen_presses and not down:
+                            # Pressed and let go between two reads: nothing was recorded.
+                            seen_presses = presses
+                            self.message_queue.put(
+                                ("no_speech", "Too short. Hold the button while you speak."))
                         continue
+                    seen_presses = self.presses
                     state = "recording"
+                    session += 1
                     speech_started = time.monotonic()
-                    chunks_since_preview = preview_every  # show the first words immediately
                     chunks = list(pre_roll) + [data]
                     pre_roll.clear()
-                    preview_parts = []
-                    last_sent = None
-                    recognizer = preview_engine.recognizer(rate) if preview_engine else None
+                    self.preview_text = ""
+                    self.preview_queue.put(("start", session, rate, b"".join(chunks)))
                     self.message_queue.put(("recording_started",))
-                    feed = chunks
-                else:
-                    chunks.append(data)
-                    feed = [data]
-                    if state == "recording" and not held:
-                        # Leave Listening now. Vosk's final result on a long sentence is
-                        # slow, and the screen used to wait for it.
+                    continue
+
+                chunks.append(data)
+                if state == "recording":
+                    if held:
+                        self.preview_queue.put(("audio", session, data))
+                    else:
                         state, tail_left = "tail", tail_chunks
                         self.transcribing.set()
+                        self.preview_queue.put(("end", session))
                         self.message_queue.put(("transcribing",))
-                    elif state == "tail" and held:
-                        state = "recording"
-                    elif state == "tail":
-                        tail_left -= 1
-                        if tail_left <= 0:
-                            if recognizer is not None:
-                                final = json.loads(recognizer.FinalResult()).get("text", "")
-                                preview_parts.append(final)
-                            preview_text = " ".join(p for p in preview_parts if p).strip()
-                            if not self.transcribing.is_set():
-                                self.transcribing.set()
-                                self.message_queue.put(("transcribing",))
-                            self.job_queue.put((b"".join(chunks), rate, preview_text))
-                            state, chunks, recognizer = "idle", [], None
-                            speech_started = None
-                            continue
-
-                if recognizer is None:
-                    continue
-                endpoint = False
-                for piece in feed:
-                    endpoint = recognizer.AcceptWaveform(piece) or endpoint
-                if endpoint:
-                    part = json.loads(recognizer.Result()).get("text", "")
-                    if part:
-                        preview_parts.append(part)
-                # PartialResult re-decodes the whole utterance, so on a long sentence it
-                # blocks the thread that watches the button. Run it a few times a second,
-                # and never after the button is up.
-                chunks_since_preview += 1
-                partial = ""
-                if state == "recording" and chunks_since_preview >= preview_every:
-                    chunks_since_preview = 0
-                    partial = json.loads(recognizer.PartialResult()).get("partial", "")
-                elif state != "recording":
-                    continue
-                text = " ".join(preview_parts + ([partial] if partial else [])).strip()
-                if text and text != last_sent and state == "recording":
-                    last_sent = text
-                    self.message_queue.put(("partial", text, match_emojis(text, fuzzy=False)))
+                elif held:  # pressed again during the short tail: keep the same recording
+                    state = "recording"
+                else:
+                    tail_left -= 1
+                    if tail_left <= 0:
+                        self.job_queue.put((b"".join(chunks), rate, self.preview_text))
+                        state, chunks = "idle", []
+                        speech_started = None
             except Exception as exc:
                 print("Audio stream error:", exc)
                 self.message_queue.put(("error", "Audio stream error. Check the microphone."))
@@ -698,6 +694,47 @@ class VisualAidApp:
         stream.stop_stream()
         stream.close()
         audio.terminate()
+
+    def run_preview(self, preview_engine):
+        """Vosk live text while the button is held. Falls behind safely on a slow Pi."""
+        recognizer = None
+        current = None
+        parts = []
+        last_sent = None
+        last_partial = 0.0
+        while self.running:
+            item = self.preview_queue.get()
+            kind, session = item[0], item[1]
+            if kind == "start":
+                current, parts, last_sent = session, [], None
+                recognizer = preview_engine.recognizer(item[2])
+                data = item[3]
+                last_partial = 0.0  # show the first words straight away
+            elif kind == "end":
+                if session == current:
+                    recognizer, current = None, None
+                continue
+            else:
+                if session != current or recognizer is None:
+                    continue
+                data = item[2]
+            if recognizer.AcceptWaveform(data):
+                part = json.loads(recognizer.Result()).get("text", "")
+                if part:
+                    parts.append(part)
+            # PartialResult re-decodes the whole utterance: run it a few times a second,
+            # and skip it while audio is waiting so the text catches up.
+            now = time.monotonic()
+            partial = ""
+            if (now - last_partial >= PREVIEW_INTERVAL_SECONDS
+                    and self.preview_queue.qsize() < 3 and self.recording.is_set()):
+                last_partial = now
+                partial = json.loads(recognizer.PartialResult()).get("partial", "")
+            text = " ".join(parts + ([partial] if partial else [])).strip()
+            if text and text != last_sent and session == current and self.recording.is_set():
+                last_sent = text
+                self.preview_text = text
+                self.message_queue.put(("partial", text, match_emojis(text, fuzzy=False)))
 
     def transcribe_worker(self, final_engine, preview_engine):
         """Run the final engine on each finished recording."""
