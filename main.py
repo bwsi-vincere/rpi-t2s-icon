@@ -107,6 +107,8 @@ WHISPER_PROMPT = None     # e.g. "toilet, medicine, hungry" to bias vocabulary
 WHISPER_VAD_FILTER = False      # True cuts pauses out first, and can cut words with them
 WHISPER_DROP_UNSURE = False     # True drops low-confidence parts, including real mumbled words
 WHISPER_KEEP_CONTEXT = False    # True decodes each part with the one before; repeats phrases
+WHISPER_BEAM_SIZE = 1 if running_on_pi() else 5  # 1 is about 3x faster on the Pi's CPU
+ANIMATION_MS = 100 if running_on_pi() else 60    # rings, dots and level bars redraw this often
 MIC_DEVICE = None         # None = default input, or part of the device name
 MIC_RETRIES = 30          # at boot, keep looking for the USB mic this many times...
 MIC_RETRY_SECONDS = 2     # ...this far apart
@@ -185,6 +187,7 @@ class VisualAidApp:
         self.trial = {}  # perf_counter times of the current press, release and screen updates
         self.state = "loading"
         self.battery_low_readings = 0
+        self.live_cards = None
 
         if not emoji_render.assets_available():
             print("Emoji SVGs not found. Run: python scripts/fetch_openmoji.py")
@@ -256,7 +259,7 @@ class VisualAidApp:
         self.stt_thread.start()
         threading.Thread(target=self.watch_battery, daemon=True).start()
         self.root.after(50, self.process_queue)
-        self.root.after(60, self.animate)
+        self.root.after(ANIMATION_MS, self.animate)
 
     # ------------------------------------------------------------------ control
     def start_recording(self):
@@ -450,7 +453,7 @@ class VisualAidApp:
         self.stage.tick(now, self.stage.level)
         self.level_meter.tick(now)
         self.header.battery.tick(now)
-        self.root.after(60, self.animate)
+        self.root.after(ANIMATION_MS, self.animate)
 
     def show_idle(self, hint=IDLE_TEXT):
         self.transcript.show("")
@@ -483,6 +486,10 @@ class VisualAidApp:
                 else:           # text-only condition of the study: no pictures at all
                     self.stage.clear()
             return text_shown, None
+        cards = [char for _phrase, char in matches]
+        if live and self.stage.mode == "cards" and cards == self.live_cards:
+            return text_shown, None  # same pictures as before; redrawing them is slow on the Pi
+        self.live_cards = cards if live else None
         self.stage.show_cards(matches, animate=not live)
         self.root.update_idletasks()
         icons_shown = time.perf_counter()
@@ -508,7 +515,8 @@ class VisualAidApp:
             f"Loading {FINAL_ENGINE} (first run downloads the model)...",
         ))
         return preview, stt_engines.load_engine(
-            FINAL_ENGINE, prompt=WHISPER_PROMPT, vad_filter=WHISPER_VAD_FILTER,
+            FINAL_ENGINE, prompt=WHISPER_PROMPT, beam_size=WHISPER_BEAM_SIZE,
+            vad_filter=WHISPER_VAD_FILTER,
             drop_unsure=WHISPER_DROP_UNSURE, keep_context=WHISPER_KEEP_CONTEXT,
         )
 
@@ -561,12 +569,6 @@ class VisualAidApp:
             return True
         except Exception:
             return False
-
-    def vosk_audio(self, data, rate):
-        """16 kHz PCM for the live preview. Capture may be 44.1 or 48 kHz."""
-        if rate == stt_engines.TARGET_RATE:
-            return data
-        return stt_engines.float_to_pcm16(stt_engines.pcm16_to_float(data, rate))
 
     def recognize_speech(self):
         """Background loop: microphone -> preview + recording buffer -> worker."""
@@ -636,8 +638,7 @@ class VisualAidApp:
                     pre_roll.clear()
                     preview_parts = []
                     last_sent = None
-                    recognizer = (preview_engine.recognizer(stt_engines.TARGET_RATE)
-                                  if preview_engine else None)
+                    recognizer = preview_engine.recognizer(rate) if preview_engine else None
                     self.message_queue.put(("recording_started",))
                     feed = chunks
                 else:
@@ -670,7 +671,7 @@ class VisualAidApp:
                     continue
                 endpoint = False
                 for piece in feed:
-                    endpoint = recognizer.AcceptWaveform(self.vosk_audio(piece, rate)) or endpoint
+                    endpoint = recognizer.AcceptWaveform(piece) or endpoint
                 if endpoint:
                     part = json.loads(recognizer.Result()).get("text", "")
                     if part:
@@ -720,13 +721,14 @@ class VisualAidApp:
                 print(f"[{FINAL_ENGINE}] {duration:.1f}s audio, {seconds:.1f}s: {text!r}"
                       f" (preview: {preview_text!r})")
                 matches = match_emojis(text, fuzzy=True) if text else []
-                stamp = None
-                if SAVE_RECORDINGS:
-                    stamp = self.save_recording(speech, duration, seconds, preview_text, text, matches)
+                stamp = time.strftime("%Y%m%d-%H%M%S") if SAVE_RECORDINGS else None
+                # Show the result first; writing to the SD card can take a moment.
                 if text:
                     self.finish_job(("transcript", text, matches, stamp))
                 else:
                     self.finish_job(("no_speech", "No speech detected. Try again."))
+                if SAVE_RECORDINGS:
+                    self.save_recording(stamp, speech, duration, seconds, preview_text, text, matches)
             except Exception as exc:
                 print("Transcription error:", exc)
                 self.finish_job(("no_speech", "Transcription failed. Try again."))
@@ -735,10 +737,9 @@ class VisualAidApp:
         self.transcribing.clear()
         self.message_queue.put(message)
 
-    def save_recording(self, speech, duration, seconds, preview_text, text, matches):
+    def save_recording(self, stamp, speech, duration, seconds, preview_text, text, matches):
         os.makedirs(RECORDINGS_DIR, exist_ok=True)
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
         wav_path = os.path.join(RECORDINGS_DIR, f"{stamp}.wav")
         with wave.open(wav_path, "wb") as wav:
             wav.setnchannels(1)
@@ -758,7 +759,6 @@ class VisualAidApp:
             ])
         if hasattr(os, "sync"):
             os.sync()  # on the SD card before the power switch can cut it
-        return stamp
 
     def log_response_times(self, stamp, text, matches, text_shown, icons_shown):
         """Append this trial's response times to logs/response_times.csv (Tk thread)."""
@@ -787,7 +787,8 @@ class VisualAidApp:
                 gap(pressed, text_shown), gap(pressed, icons_shown),
             ])
         if hasattr(os, "sync"):
-            os.sync()
+            # Off the Tk thread: a sync here froze the screen for a moment.
+            threading.Thread(target=os.sync, daemon=True).start()
 
 
 if __name__ == "__main__":
