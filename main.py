@@ -513,7 +513,7 @@ class VisualAidApp:
         )
 
     def open_microphone(self, audio):
-        """Open the input at 16 kHz if possible, else at the device's own rate."""
+        """Open the USB mic. On the Pi its raw device often rejects 16 kHz."""
         device_index = None
         if MIC_DEVICE is not None:
             for index in range(audio.get_device_count()):
@@ -527,17 +527,46 @@ class VisualAidApp:
                 else audio.get_default_input_device_info())
         print(f"Microphone: {info['name']}")
 
-        for rate in (stt_engines.TARGET_RATE, int(info["defaultSampleRate"])):
+        native = int(info.get("defaultSampleRate") or 0)
+        rates = []
+        for rate in (stt_engines.TARGET_RATE, native, 48000, 44100, 32000, 22050):
+            if rate > 0 and rate not in rates:
+                rates.append(rate)
+        device = device_index if device_index is not None else info.get("index")
+        supported = [rate for rate in rates if self.mic_rate_supported(audio, device, rate)]
+        # A failed 16 kHz open can stall the next one, so skip it unless nothing else works.
+        attempt = supported or [rate for rate in rates if rate != stt_engines.TARGET_RATE] or rates
+        for rate in attempt:
             frames = int(rate * CHUNK_SECONDS)
             try:
                 stream = audio.open(
                     format=pyaudio.paInt16, channels=1, rate=rate, input=True,
                     input_device_index=device_index, frames_per_buffer=frames,
                 )
+                if rate == stt_engines.TARGET_RATE:
+                    print(f"Microphone opened at {rate} Hz")
+                else:
+                    print(f"Microphone opened at {rate} Hz; speech engines use "
+                          f"{stt_engines.TARGET_RATE} Hz")
                 return stream, rate, frames
             except Exception as exc:
                 print(f"Could not open microphone at {rate} Hz: {exc}")
         raise RuntimeError("no usable sample rate")
+
+    def mic_rate_supported(self, audio, device, rate):
+        try:
+            audio.is_format_supported(
+                rate, input_device=device, input_channels=1, input_format=pyaudio.paInt16,
+            )
+            return True
+        except Exception:
+            return False
+
+    def vosk_audio(self, data, rate):
+        """16 kHz PCM for the live preview. Capture may be 44.1 or 48 kHz."""
+        if rate == stt_engines.TARGET_RATE:
+            return data
+        return stt_engines.float_to_pcm16(stt_engines.pcm16_to_float(data, rate))
 
     def recognize_speech(self):
         """Background loop: microphone -> preview + recording buffer -> worker."""
@@ -550,6 +579,9 @@ class VisualAidApp:
 
         # At boot the USB mic and the audio service can appear after the app starts.
         # PortAudio only lists devices when it starts, so each attempt starts it again.
+        # plughw converts 16 kHz onto a mic that only captures at 44.1 or 48 kHz.
+        if os.name != "nt":
+            os.environ["PA_ALSA_PLUGHW"] = "1"
         for attempt in range(MIC_RETRIES + 1):
             audio = pyaudio.PyAudio()
             try:
@@ -604,7 +636,8 @@ class VisualAidApp:
                     pre_roll.clear()
                     preview_parts = []
                     last_sent = None
-                    recognizer = preview_engine.recognizer(rate) if preview_engine else None
+                    recognizer = (preview_engine.recognizer(stt_engines.TARGET_RATE)
+                                  if preview_engine else None)
                     self.message_queue.put(("recording_started",))
                     feed = chunks
                 else:
@@ -637,7 +670,7 @@ class VisualAidApp:
                     continue
                 endpoint = False
                 for piece in feed:
-                    endpoint = recognizer.AcceptWaveform(piece) or endpoint
+                    endpoint = recognizer.AcceptWaveform(self.vosk_audio(piece, rate)) or endpoint
                 if endpoint:
                     part = json.loads(recognizer.Result()).get("text", "")
                     if part:
