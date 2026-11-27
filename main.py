@@ -102,6 +102,11 @@ def restore_desktop_panel():
 FINAL_ENGINE = "whisper-base"  # vosk | whisper-tiny | whisper-base | whisper-small
 LIVE_PREVIEW = True       # Vosk text while the button is held (needs model/)
 WHISPER_PROMPT = None     # e.g. "toilet, medicine, hungry" to bias vocabulary
+# Whisper keeps the whole utterance, like the Vosk preview. Recordings with no
+# detected speech still come back empty, so silence does not become a sentence.
+WHISPER_VAD_FILTER = False      # True cuts pauses out first, and can cut words with them
+WHISPER_DROP_UNSURE = False     # True drops low-confidence parts, including real mumbled words
+WHISPER_KEEP_CONTEXT = False    # True decodes each part with the one before; repeats phrases
 MIC_DEVICE = None         # None = default input, or part of the device name
 MIC_RETRIES = 30          # at boot, keep looking for the USB mic this many times...
 MIC_RETRY_SECONDS = 2     # ...this far apart
@@ -552,7 +557,10 @@ class VisualAidApp:
             "status",
             f"Loading {FINAL_ENGINE} (first run downloads the model)...",
         ))
-        return preview, stt_engines.load_engine(FINAL_ENGINE, prompt=WHISPER_PROMPT)
+        return preview, stt_engines.load_engine(
+            FINAL_ENGINE, prompt=WHISPER_PROMPT, vad_filter=WHISPER_VAD_FILTER,
+            drop_unsure=WHISPER_DROP_UNSURE, keep_context=WHISPER_KEEP_CONTEXT,
+        )
 
     def open_microphone(self, audio):
         """Open the input at 16 kHz if possible, else at the device's own rate."""

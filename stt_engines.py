@@ -76,7 +76,18 @@ class VoskEngine:
 
 
 class WhisperEngine:
-    def __init__(self, model_id, prompt=None, beam_size=5, cpu_threads=4):
+    """Whisper through faster-whisper.
+
+    The defaults keep every part of the utterance, like the Vosk preview:
+    silence is not cut out, unsure segments are kept, and timestamps are on so
+    Whisper keeps going after the first sentence. A recording with no detected
+    speech returns "" instead of an invented sentence. ``vad_filter=True`` and
+    ``drop_unsure=True`` are stricter but drop real words; ``keep_context=True``
+    makes Whisper repeat phrases ("water water").
+    """
+
+    def __init__(self, model_id, prompt=None, beam_size=5, cpu_threads=4,
+                 vad_filter=False, drop_unsure=False, keep_context=False):
         from faster_whisper import WhisperModel
         os.makedirs(WHISPER_DIR, exist_ok=True)
         self.model = WhisperModel(
@@ -85,22 +96,42 @@ class WhisperEngine:
         )
         self.prompt = prompt
         self.beam_size = beam_size
+        self.vad_filter = vad_filter
+        self.drop_unsure = drop_unsure
+        self.keep_context = keep_context
+
+    @staticmethod
+    def has_speech(audio):
+        """True if the voice detector finds any speech in the recording.
+
+        Used only as a yes/no gate: Whisper invents sentences for near-silent
+        recordings, but the whole recording is still transcribed when there is
+        speech, because the detector's boundaries clip real words.
+        """
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+        return bool(get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=500)))
 
     def transcribe(self, audio):
+        audio = normalize(audio)
+        if not self.has_speech(audio):
+            return ""
+        options = {}
+        if self.vad_filter:
+            options["vad_parameters"] = {"min_silence_duration_ms": 500}
         segments, _info = self.model.transcribe(
-            normalize(audio),
+            audio,
             language="en",
             beam_size=self.beam_size,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-            condition_on_previous_text=False,
-            without_timestamps=True,
+            vad_filter=self.vad_filter,
+            condition_on_previous_text=self.keep_context,
+            without_timestamps=False,  # text-only decoding often stops after one sentence
             initial_prompt=self.prompt,
+            **options,
         )
         texts = []
         for segment in segments:
             # Whisper invents text ("Thank you.") on near-silent audio.
-            if segment.no_speech_prob > 0.6 and segment.avg_logprob < -1.0:
+            if self.drop_unsure and segment.no_speech_prob > 0.6 and segment.avg_logprob < -1.0:
                 continue
             texts.append(segment.text.strip())
         return " ".join(t for t in texts if t).strip()

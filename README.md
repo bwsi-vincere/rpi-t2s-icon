@@ -105,6 +105,7 @@ The settings block is at the top of `main.py`.
 | Setting | Value | Notes |
 |---|---|---|
 | `FINAL_ENGINE` | `"whisper-base"` | Final transcript after release. `"vosk"` matches the paper's methodology; `"whisper-tiny"` is faster; `"whisper-small"` is more accurate but slower |
+| `WHISPER_VAD_FILTER`, `WHISPER_DROP_UNSURE`, `WHISPER_KEEP_CONTEXT` | `False`, `False`, `False` | Whisper transcribes the whole recording, so it no longer stops after the first sentence or drops a soft clause. A recording with no detected speech still comes back empty. Setting the first two to `True` cuts pauses and unsure parts, which also drops real words; `WHISPER_KEEP_CONTEXT = True` makes Whisper repeat phrases |
 | `LIVE_PREVIEW` | `True` | Vosk text while the button is held; needs `model/` |
 | `MIC_DEVICE` | `None` | Default input. Set part of the device name, such as `"USB"`, if the wrong microphone is used |
 | `BUTTON_PIN`, `BUTTON_WIRING` | `17`, `"external-pull-up"` | Must match the circuit in section 1 |
