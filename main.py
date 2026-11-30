@@ -106,6 +106,7 @@ MIC_DEVICE = None         # None = default input, or part of the device name
 MIC_RETRIES = 30          # at boot, keep looking for the USB mic this many times...
 MIC_RETRY_SECONDS = 2     # ...this far apart
 CHUNK_SECONDS = 0.125
+PREVIEW_INTERVAL_SECONDS = 0.5  # how often the live Vosk text updates while the button is held
 PRE_ROLL_SECONDS = 0.5    # audio kept from just before the press
 TAIL_SECONDS = 0.4        # audio kept after the release
 MIN_SPEECH_SECONDS = 0.3
@@ -114,7 +115,6 @@ SAVE_RECORDINGS = True    # recordings/*.wav, logs/transcripts.csv and logs/resp
 BUTTON_PIN = 17           # BCM GPIO 17 (physical pin 11); wire it as BUTTON_WIRING says
 BUTTON_WIRING = "external-pull-up"  # external-pull-up | external-pull-down | internal-pull-up
 LED_PIN = 27              # BCM GPIO 27 (pin 13) -> 220 ohm -> LED -> GND (pin 14); None = no LED
-SHUTDOWN_HOLD_SECONDS = 10  # hold the GPIO button this long to power off safely; None = never
 FULLSCREEN = running_on_pi()  # fills the 7" HDMI LCD on the Pi; windowed on a PC
 WINDOW_SIZE = "1024x600"  # 7" HDMI LCD resolution; the layout scales to it (designed at 800x480)
 HIDE_CURSOR = running_on_pi()  # no mouse pointer over the app on the device
@@ -230,9 +230,6 @@ class VisualAidApp:
                 # the Event and the queue, never Tk widgets.
                 self.gpio_button.when_pressed = self.start_recording
                 self.gpio_button.when_released = self.stop_recording
-                if SHUTDOWN_HOLD_SECONDS:
-                    self.gpio_button.hold_time = SHUTDOWN_HOLD_SECONDS
-                    self.gpio_button.when_held = self.request_shutdown
                 print(f"GPIO button ready on BCM {BUTTON_PIN} ({BUTTON_WIRING})")
             except Exception as exc:
                 print(f"GPIO button unavailable ({exc}); using on-screen button only")
@@ -295,10 +292,6 @@ class VisualAidApp:
             self.led.blink(on_time=0.2, off_time=0.2)
         else:
             self.led.off()
-
-    def request_shutdown(self):
-        """Long press on the GPIO button. Runs on a gpiozero thread."""
-        self.message_queue.put(("shutdown",))
 
     def shutdown(self):
         """Power the Pi off cleanly so the slide switch never cuts a running system."""
@@ -385,9 +378,6 @@ class VisualAidApp:
                     self.transcript.show(message[1], muted=True)
                     self.set_state("error", "Ask a grown-up to check the device")
                     self.set_led("blink")
-                elif kind == "shutdown":
-                    self.shutdown()
-                    return
         except queue.Empty:
             pass
         if self.running:
@@ -564,6 +554,8 @@ class VisualAidApp:
         chunks = []
         recognizer = None
         preview_parts = []
+        partial = ""
+        last_partial = 0.0
         last_sent = None
 
         while self.running:
@@ -581,6 +573,8 @@ class VisualAidApp:
                     chunks = list(pre_roll) + [data]
                     pre_roll.clear()
                     preview_parts = []
+                    partial = ""
+                    last_partial = 0.0
                     last_sent = None
                     recognizer = preview_engine.recognizer(rate) if preview_engine else None
                     self.message_queue.put(("recording_started",))
@@ -607,17 +601,22 @@ class VisualAidApp:
 
                 if recognizer is None:
                     continue
-                partial = ""
                 for piece in feed:
                     if recognizer.AcceptWaveform(piece):
                         part = json.loads(recognizer.Result()).get("text", "")
                         if part:
                             preview_parts.append(part)
                         partial = ""
-                    else:
-                        partial = json.loads(recognizer.PartialResult()).get("partial", "")
+                if state != "recording":
+                    continue
+                # PartialResult re-decodes the whole sentence so far. On the Pi, calling it every
+                # chunk lets a long sentence slow this loop until the release is seen late.
+                now = time.monotonic()
+                if now - last_partial >= PREVIEW_INTERVAL_SECONDS:
+                    last_partial = now
+                    partial = json.loads(recognizer.PartialResult()).get("partial", "")
                 text = " ".join(preview_parts + ([partial] if partial else [])).strip()
-                if text and text != last_sent and state == "recording":
+                if text and text != last_sent:
                     last_sent = text
                     self.message_queue.put(("partial", text, match_emojis(text, fuzzy=False)))
             except Exception as exc:
